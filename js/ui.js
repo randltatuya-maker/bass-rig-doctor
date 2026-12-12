@@ -116,7 +116,7 @@ export function createUI(root, deps) {
         if (was && was.playing && !selfStop && S.nowTake) scrubOf(S.nowTake).pos = 0;
         if (!S.playWait) S.nowTake = null;
       }
-      if (S.mode === 'result') { updateListen(); placeHead(); }
+      if (S.mode === 'result') { updateListen(); drawScrubState(); }      // 範囲の1行（くり返し中／くり返す範囲）と線も合わせる
     });
     try { offLost = S.engine.on('lost', onLost); } catch (e) { offLost = null; }
     return S.engine;
@@ -969,11 +969,11 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     bar.classList.toggle('looped', !!L);
     // 下の1行：範囲がなければ使い方、あれば「◯–◯ をくり返し中」と「くり返しをやめる」
     const foot = root.querySelector('[data-scrub-foot]');
-    const key = st.loop ? `${mmss(st.loop.start)}–${mmss(st.loop.end)}` : '';
+    const key = st.loop ? `${loopLabel(st.loop)}${loopPlaying(take) ? '' : '|止'}` : '';
     if (foot && (foot.dataset.key !== key || !foot.firstChild)) {
       foot.dataset.key = key;
       foot.innerHTML = st.loop
-        ? `<p class="scrub-msg on" data-loop-line><span class="num">${key}</span> をくり返し中</p><button type="button" class="btn-line" data-act="loop-off">くり返しをやめる</button>`
+        ? `<p class="scrub-msg on" data-loop-line><span class="num">${loopLabel(st.loop)}</span> ${loopWord(take)}</p><button type="button" class="btn-line" data-act="loop-off">くり返しをやめる</button>`
         : '<p class="scrub-msg">押すとそこから鳴る。なぞると範囲をくり返す。</p>';
       if (footKey !== null && footKey !== key) M.anim(foot, [{ opacity: 0 }, { opacity: 1 }], { dur: M.ms('fade') });
       revealSel();       // 行の高さが変わって、選んでいる帯の行が隠れたら、見える所まで送る
@@ -981,17 +981,24 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     footKey = key;
     placeHead();
   }
+  // 範囲の表示：始まりは切り捨て、終わりは切り上げ（「0:03–0:03」のように同じ数字にならないように）
+  function loopLabel(L) { return `${mmss(Math.floor(L.start))}–${mmss(Math.max(Math.floor(L.start) + 1, Math.ceil(L.end)))}`; }
+  // 鳴っている間だけ「くり返し中」。止まっている間は「くり返す範囲」
+  function loopPlaying(take) { return !!(S.playing && S.playing.playing && S.nowTake === take); }
+  function loopWord(take) { return loopPlaying(take) ? 'をくり返し中' : 'がくり返す範囲'; }
   // 再生位置の線（transform で動かす）。鳴っていないときは覚えている位置に置く
   function placeHead() {
     const bar = root.querySelector('[data-scrub-bar]'), take = curTake(); if (!bar || !take) return;
     const ph = bar.querySelector('.scrub-ph'); if (!ph) return;
     const dur = takeDur(take), pos = Math.max(0, Math.min(dur, scrubOf(take).pos || 0)), W = bar.clientWidth;
-    ph.style.transform = `translateX(${((pos / dur) * W).toFixed(1)}px)`;
+    ph.style.transform = `translateX(${((pos / dur) * W).toFixed(1)}px)`;      // 幅が変わったら置き直す（下の resize）
     bar.setAttribute('aria-valuenow', pos.toFixed(1));
     const st = scrubOf(take);
-    const txt = `${mmss(Math.floor(pos))} / ${mmss(dur)}` + (st.loop ? `、${mmss(st.loop.start)}–${mmss(st.loop.end)} をくり返し中` : '');
+    const txt = `${mmss(Math.floor(pos))} / ${mmss(dur)}` + (st.loop ? `、${loopLabel(st.loop)} ${loopWord(take)}` : '');
     if (bar.getAttribute('aria-valuetext') !== txt) bar.setAttribute('aria-valuetext', txt);
   }
+  // ウィンドウの大きさや画面の向きが変わったら、線を新しい幅で置き直す（止めている間に古い位置のまま残らないように）
+  if (typeof window !== 'undefined') window.addEventListener('resize', () => { if (S.mode === 'result') placeHead(); });
   // 鳴っている間は、毎フレーム engine.position() を読んで線を動かす（動きを減らす設定でも動かす。情報なので）
   let headRaf = 0;
   function runHead() {
@@ -1010,7 +1017,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
   function seekTo(t, { silent = false } = {}) {
     const take = curTake(); if (!take) return;
     const st = scrubOf(take), dur = takeDur(take);
-    t = Math.max(0, Math.min(dur, t));
+    t = Math.max(0, Math.min(Math.max(0, dur - 0.5), t));       // 右端を押したら、最後の 0.5 秒から（頭に戻さない）
     if (st.loop && (t < st.loop.start || t >= st.loop.end)) st.loop = null;     // 範囲の外を押したら、範囲を消してそこから
     st.pos = t;
     drawScrubState();

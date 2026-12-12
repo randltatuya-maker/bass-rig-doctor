@@ -89,7 +89,16 @@ CHECK_JS = r"""
     // 送る箱の中の文字は、箱の見えている範囲に切り取ってから重なりを調べる（箱の外へ送られて見えていない部分は、ほかの文字と重ならない）
     { const bx = {e, l: br.left + 1, r: br.right - 1, t: br.top + slack + 1, b: br.bottom - slack - 1};
       if (V.sc) { bx.t = Math.max(bx.t, V.t); bx.b = Math.min(bx.b, V.b); }
-      if (bx.b > bx.t) boxes.push(bx); }
+      // 下に貼り付けた操作の帯（position: sticky / fixed。例：置く前の画面の録るボタン）の後ろへ送られて隠れている文字は、重なりに数えない。
+      // 貼り付けていない物どうしの重なり（押し縮められて重なった文字や、ボタンに覆われた文字）は、今までどおり数える
+      let covered = false;
+      if (bx.b > bx.t) for (const s2 of document.elementsFromPoint((bx.l + bx.r) / 2, (bx.t + bx.b) / 2)) {
+        if (s2 === e || e.contains(s2) || s2.contains(e)) break;
+        let a2 = s2, stuck = false;
+        while (a2 && a2 !== document.body) { const ps = getComputedStyle(a2).position; if (ps === "sticky" || ps === "fixed") { stuck = true; break; } a2 = a2.parentElement; }
+        if (stuck) { covered = true; break; }
+      }
+      if (bx.b > bx.t && !covered) boxes.push(bx); }
     // 見出しは、改行を入れた所以外で折り返さない（「許可が / が」のような1字だけの行を見つける）
     if (e.tagName === "H1") { const tops = new Set([...range.getClientRects()].filter(q => q.width > 1).map(q => Math.round(q.top))); const want = e.querySelectorAll("br").length + 1; range.selectNodeContents(e); const all = new Set([...range.getClientRects()].filter(q => q.width > 1).map(q => Math.round(q.top))); if (all.size > want) out.overlap.push(sel(e) + " 見出しが " + all.size + " 行に折り返している（改行は " + want + " 行）"); range.selectNodeContents(tn); }
     // 押す所の文字は1行に収める（「録り直 / す」のような折り返しを見つける）
@@ -524,8 +533,9 @@ async def run_scrub(gate, browser, base, w, h):
     await pg.wait_for_selector("#app [data-loop-line]")
     st = await scrub(pg)
     lp = parse_loop(st["loopLine"])
-    chk(lp is not None and lp[0] in (4, 5) and lp[1] in (7,) and st["stopBtn"] and not st["selHidden"] and "をくり返し中" in st["loopLine"],
-        "なぞると範囲ができ、「0:0x–0:07 をくり返し中」と「くり返しをやめる」が出る", str(st))
+    # 表示は、始まりを切り捨て・終わりを切り上げ（約4.8〜7.2秒 → 0:04–0:08）。範囲の外の数字を出さず、同じ数字が並ばないように
+    chk(lp is not None and lp[0] == 4 and lp[1] == 8 and st["stopBtn"] and not st["selHidden"] and "をくり返し中" in st["loopLine"],
+        "なぞると範囲ができ、「0:04–0:08 をくり返し中」と「くり返しをやめる」が出る", str(st))
     await pg.wait_for_timeout(3200)    # 範囲（2.4秒）より長く待つ
     st = await scrub(pg)
     chk(st["playing"] == "dou" and 4.7 <= st["now"] <= 7.3, "範囲より長く待っても鳴り続け、位置は範囲の中", str(st))
@@ -628,7 +638,7 @@ async def run_scrub(gate, browser, base, w, h):
 
 
 # 横に広い画面・低い画面（PC の Chrome、タブレット、スマホの横向き）でも、主な操作が画面の中にあること
-WIDE = [(1920, 900), (1366, 700), (1024, 1366), (800, 360)]
+WIDE = [(1920, 900), (1366, 700), (1280, 600), (1366, 620), (1024, 1366), (800, 360), (360, 640), (320, 568)]
 IN_VIEW = """(sel) => { const e = document.querySelector(sel); if (!e) return 'なし'; const r = e.getBoundingClientRect();
   return (r.top >= -1 && r.left >= -1 && r.bottom <= innerHeight + 1 && r.right <= innerWidth + 1 && r.width >= 44 && r.height >= 44) ? 'ok' : `外（top ${Math.round(r.top)} bottom ${Math.round(r.bottom)} 画面 ${innerHeight}）`; }"""
 REACH = """(sel) => { const e = document.querySelector(sel); if (!e) return 'なし'; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect();
@@ -654,6 +664,12 @@ async def run_wide(gate, browser, base, w, h):
     await need("[data-act=stop]", "録音中：止めるボタン")
     await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_rec.png"))
     await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle [data-act=rec-band]"); await settle(pg)
+    # 単体を録り終えたあとの置く前の画面：高さが足りなくても、文字が重ならない（押し縮めず、縦に送る）
+    await pg.evaluate("document.querySelector('#app').scrollTop = 0")
+    ov = (await pg.evaluate(CHECK_JS))["overlap"]
+    if ov: gate.fail(f"{w}x{h} 置く前（単体のあと）", "文字の重なり: " + " / ".join(ov[:3]))
+    else: gate.ok(f"{w}x{h} 置く前（単体のあと）", "文字の重なりなし")
+    await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_idle2.png"))
     await pg.evaluate("document.querySelector('[data-act=rec-band]').scrollIntoView({ block: 'center' })")
     await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(700)
     await need("[data-act=stop]", "録音中（2回目）：止めるボタン")
@@ -661,6 +677,34 @@ async def run_wide(gate, browser, base, w, h):
     await need("[data-scrub-bar]", "結果：時間のバー")
     await need("[data-act=play-band]", "結果：聴くボタン")
     await need("[data-act=save]", "結果：記録に残す")
+    await pg.evaluate("document.querySelector('#app').scrollTop = 0")
+    ov = (await pg.evaluate(CHECK_JS))["overlap"]
+    if ov: gate.fail(f"{w}x{h} 結果", "文字の重なり: " + " / ".join(ov[:3]))
+    else: gate.ok(f"{w}x{h} 結果", "文字の重なりなし")
+    # 時間のバー：範囲を作って止めると「くり返す範囲」、鳴らすと「くり返し中」。ウィンドウの大きさを変えても、線の位置（割合）は同じ
+    bar = await pg.evaluate("(() => { const b = document.querySelector('[data-scrub-bar]'); b.scrollIntoView({ block: 'center' }); const r = b.getBoundingClientRect(); return { x: r.left, y: r.top + r.height / 2, w: r.width }; })()")
+    await pg.mouse.move(bar["x"] + bar["w"] * 0.30, bar["y"]); await pg.mouse.down()
+    await pg.mouse.move(bar["x"] + bar["w"] * 0.45, bar["y"], steps=6); await pg.mouse.up()
+    await pg.wait_for_timeout(500)
+    t1 = (await pg.locator("[data-loop-line]").text_content() or "").strip()
+    stop_sel = "[data-act=play-band]" if await pg.evaluate("document.querySelector('[data-listen]').dataset.playing !== 'all'") else "[data-act=play-all]"
+    await pg.evaluate("(s) => document.querySelector(s).click()", stop_sel); await pg.wait_for_timeout(400)
+    t2 = (await pg.locator("[data-loop-line]").text_content() or "").strip()
+    if "くり返し中" in t1 and "くり返す範囲" in t2 and "くり返し中" not in t2: gate.ok(f"{w}x{h} 範囲の文", "鳴っている間だけ「くり返し中」")
+    else: gate.fail(f"{w}x{h} 範囲の文", f"鳴っているとき {t1!r} ／ 止めたとき {t2!r}")
+    frac = "(() => { const b = document.querySelector('[data-scrub-bar]').getBoundingClientRect(), p = document.querySelector('.scrub-ph').getBoundingClientRect(); return (p.left - b.left) / b.width; })()"
+    f1 = await pg.evaluate(frac)
+    await pg.set_viewport_size({"width": max(320, w - 160), "height": h}); await pg.wait_for_timeout(300)
+    f2 = await pg.evaluate(frac)
+    await pg.set_viewport_size({"width": w, "height": h}); await pg.wait_for_timeout(200)
+    if abs(f1 - f2) < 0.01 and 0.25 < f1 < 0.5: gate.ok(f"{w}x{h} 線の位置", f"ウィンドウの幅を変えても同じ割合（{f1:.3f} → {f2:.3f}）")
+    else: gate.fail(f"{w}x{h} 線の位置", f"ウィンドウの幅を変えるとずれる（{f1:.3f} → {f2:.3f}）")
+    # 右端を押すと、頭ではなく最後の少し手前から鳴る
+    await pg.evaluate("(s) => document.querySelector(s).click()", "[data-act=loop-off]"); await pg.wait_for_timeout(200)
+    await pg.mouse.click(bar["x"] + bar["w"] - 1, bar["y"]); await pg.wait_for_timeout(250)
+    now = await pg.evaluate("+document.querySelector('[data-scrub-bar]').getAttribute('aria-valuenow') / +document.querySelector('[data-scrub-bar]').getAttribute('aria-valuemax')")
+    if now > 0.9: gate.ok(f"{w}x{h} 右端を押す", f"最後の手前から鳴る（{now:.2f}）")
+    else: gate.fail(f"{w}x{h} 右端を押す", f"頭に戻る（{now:.2f}）")
     await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_result.png"))
     # なぞってくり返しの範囲を作っても、主な操作が画面の中にある
     await pg.evaluate("document.querySelector('[data-scrub-bar]').scrollIntoView({ block: 'center' })")

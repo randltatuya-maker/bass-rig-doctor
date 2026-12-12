@@ -206,7 +206,7 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
 .scrub { margin-top: 8px; flex: none; display: flex; flex-direction: column-reverse; }
 .scrub-row { display: flex; align-items: center; gap: 8px; }
 .scrub-t { flex: none; font-weight: 700; font-size: 13px; line-height: 1; color: var(--weak); font-variant-numeric: tabular-nums; }
-.scrub-bar { position: relative; flex: 1; min-width: 0; height: 48px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; outline: none; }
+.scrub-bar { position: relative; flex: 1; min-width: 0; height: 48px; cursor: pointer; touch-action: pan-y; user-select: none; -webkit-user-select: none; outline: none; }
 .scrub-bar.k-solo { color: var(--paper); }
 .scrub-bar.k-band { color: var(--blue); }
 .scrub-bar:focus-visible { outline: 2px solid var(--paper); outline-offset: 2px; }
@@ -306,11 +306,25 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
   .say b { font-size: 20px; }
 }
 
+/* 置く前の画面は、高さが足りないとき（PC の低いウィンドウ、小さいスマホ）に中身を押し縮めない。入りきらない分は縦に送る */
+:is(#app, .screen-ghost).idle { overflow-y: auto; }
+:is(#app, .screen-ghost).idle > * { flex-shrink: 0; }
+:is(#app, .screen-ghost).idle .live { min-height: 148px; }
+/* 送っても、録るボタンはいつも下に見えている（とても低い画面を除く） */
+@media (min-height: 561px) {
+  :is(#app, .screen-ghost).idle .foot { position: sticky; bottom: 0; z-index: 2; background: var(--ground); padding-top: 8px; margin-top: 16px; }
+}
+/* 幅のとても狭いスマホ（320px など）：タブと下のボタンの文字が2行に折れないように詰める */
+@media (max-width: 340px) {
+  .src-tabs button { font-size: 12px; gap: 4px; }
+  .foot2 .btn-line { font-size: 12px; padding: 0 4px; gap: 4px; }
+}
+
 /* とても低い画面（スマホの横向きなど）：録音中は飾りを省いて「止める」を必ず画面に入れる。ほかの画面は縦に送れるようにする */
 @media (max-height: 560px) {
-  #app { overflow-y: auto; }
-  #app > * { flex-shrink: 0; }
-  #app.rec { overflow: hidden; }
+  :is(#app, .screen-ghost) { overflow-y: auto; }
+  :is(#app, .screen-ghost) > * { flex-shrink: 0; }
+  :is(#app, .screen-ghost).rec { overflow: hidden; }
   .rec .wave, .rec .clip-row, .rec .hint { display: none; }
   .rec-time svg { max-height: 26vh; max-height: 26dvh; }
   .btn-stop { height: 56px; }
