@@ -92,8 +92,15 @@ export function snapshot(root) {
   const marks = ['data-act', 'data-time', 'data-live-wait', 'data-graph', 'data-listen', 'data-cards', 'data-scrub', 'data-scrub-bar', 'data-scrub-foot', 'data-loop-line'];
   g.querySelectorAll(marks.map((a) => '[' + a + ']').join(',')).forEach((e) => { for (const a of marks) e.removeAttribute(a); });
   g.querySelectorAll('input[id],textarea[id]').forEach((e) => e.removeAttribute('id'));
-  g.scrollTop = 0;
+  // 送っていた位置を控える（写しを置いたあとで同じ位置へ送る。置く前の画面を送ってから録るボタンを押したとき、下の画面が先頭へ飛ばないように）
+  const src = [root, ...root.querySelectorAll('[data-scroll-y]')], dst = [g, ...g.querySelectorAll('[data-scroll-y]')];
+  g._tops = src.map((e) => e.scrollTop); g._boxes = dst;
   return g;
+}
+// 写しを置いたあとに呼ぶ：控えておいた送り位置を写しへ移す
+function restoreScroll(g) {
+  if (!g || !g._tops) return;
+  g._boxes.forEach((e, i) => { if (g._tops[i]) e.scrollTop = g._tops[i]; });
 }
 const circle = (r, x, y) => `circle(${Math.round(r)}px at ${Math.round(x)}px ${Math.round(y)}px)`;
 const far = (x, y) => Math.ceil(Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))) + 2;
@@ -102,7 +109,7 @@ const far = (x, y) => Math.ceil(Math.hypot(Math.max(x, innerWidth - x), Math.max
 export function reveal(root, ghost, x, y) {
   if (!ghost) { anim(root, [{ opacity: 0 }, { opacity: 1 }], { dur: 120 }); return null; }
   ghost.classList.add('under');
-  root.after(ghost);
+  root.after(ghost); restoreScroll(ghost);
   const a = anim(root, [{ clipPath: circle(0, x, y) }, { clipPath: circle(far(x, y), x, y) }], { dur: ms('reveal'), easing: 'in-out' });
   const done = () => ghost.remove();
   if (!a) done(); else a.finished.then(done, done);
@@ -112,7 +119,7 @@ export function reveal(root, ghost, x, y) {
 export function recede(root, ghost, x, y) {
   if (!ghost) return null;
   ghost.classList.add('over');
-  root.after(ghost);
+  root.after(ghost); restoreScroll(ghost);
   const a = anim(ghost, [{ clipPath: circle(far(x, y), x, y) }, { clipPath: circle(0, x, y) }], { dur: ms('recede'), easing: 'in-out' });
   const done = () => ghost.remove();
   if (!a) done(); else a.finished.then(done, done);

@@ -312,7 +312,9 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
 :is(#app, .screen-ghost).idle .live { min-height: 148px; }
 /* 送っても、録るボタンはいつも下に見えている（とても低い画面を除く） */
 @media (min-height: 561px) {
-  :is(#app, .screen-ghost).idle .foot { position: sticky; bottom: 0; z-index: 2; background: var(--ground); padding-top: 8px; margin-top: 16px; }
+  /* 帯の地を画面の下端まで伸ばす（下のすき間から、送られた中身が半分だけ見えないように） */
+  :is(#app, .screen-ghost).idle { padding-bottom: 0; }
+  :is(#app, .screen-ghost).idle .foot { position: sticky; bottom: 0; z-index: 2; background: var(--ground); padding-top: 8px; margin-top: 16px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
 }
 /* 幅のとても狭いスマホ（320px など）：タブと下のボタンの文字が2行に折れないように詰める */
 @media (max-width: 340px) {

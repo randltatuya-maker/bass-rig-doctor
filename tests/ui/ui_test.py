@@ -19,6 +19,15 @@ CHECK_JS = r"""
   const vw = innerWidth, vh = innerHeight;
   const out = {overflow: [], clip: [], contrast: [], tap: [], small: [], overlap: [], texts: 0, chars: 0, boldChars: 0, jpChars: 0, jpBold: 0};
   const boxes = [];
+  // 貼り付けた帯（sticky / fixed）のうち、地が不透明なものの矩形
+  const stuck = [];
+  for (const el of document.querySelectorAll("body *")) {
+    const cs0 = getComputedStyle(el); if (cs0.position !== "sticky" && cs0.position !== "fixed") continue;
+    if (cs0.display === "none" || cs0.visibility === "hidden" || el.closest("[aria-hidden='true']")) continue;
+    const m0 = cs0.backgroundColor.match(/rgba?\(([^)]+)\)/); const p0 = m0 ? m0[1].split(/[ ,\/]+/).map(Number) : null;
+    if (!p0 || (p0.length > 3 && p0[3] <= 0.5)) continue;
+    const r0 = el.getBoundingClientRect(); if (r0.width && r0.height) stuck.push({el, l: r0.left, r: r0.right, t: r0.top, b: r0.bottom});
+  }
   const de = document.documentElement;
   if (de.scrollWidth > vw + 0.5) out.overflow.push("page scrollWidth " + de.scrollWidth);
   if (de.scrollHeight > vh + 0.5) out.overflow.push("page scrollHeight " + de.scrollHeight);
@@ -89,16 +98,14 @@ CHECK_JS = r"""
     // 送る箱の中の文字は、箱の見えている範囲に切り取ってから重なりを調べる（箱の外へ送られて見えていない部分は、ほかの文字と重ならない）
     { const bx = {e, l: br.left + 1, r: br.right - 1, t: br.top + slack + 1, b: br.bottom - slack - 1};
       if (V.sc) { bx.t = Math.max(bx.t, V.t); bx.b = Math.min(bx.b, V.b); }
-      // 下に貼り付けた操作の帯（position: sticky / fixed。例：置く前の画面の録るボタン）の後ろへ送られて隠れている文字は、重なりに数えない。
-      // 貼り付けていない物どうしの重なり（押し縮められて重なった文字や、ボタンに覆われた文字）は、今までどおり数える
-      let covered = false;
-      if (bx.b > bx.t) for (const s2 of document.elementsFromPoint((bx.l + bx.r) / 2, (bx.t + bx.b) / 2)) {
-        if (s2 === e || e.contains(s2) || s2.contains(e)) break;
-        let a2 = s2, stuck = false;
-        while (a2 && a2 !== document.body) { const ps = getComputedStyle(a2).position; if (ps === "sticky" || ps === "fixed") { stuck = true; break; } a2 = a2.parentElement; }
-        if (stuck) { covered = true; break; }
+      // 下や上に貼り付けた操作の帯（position: sticky / fixed で、地が不透明なもの。例：置く前の画面の録るボタンの帯）の後ろへ
+      // 送られて隠れている部分は、帯の矩形で切り取ってから重なりを調べる。帯からはみ出して見えている部分は、今までどおり調べる
+      for (const k of stuck) {
+        if (k.el === e || k.el.contains(e) || bx.r <= k.l || bx.l >= k.r || bx.b <= k.t || bx.t >= k.b) continue;
+        const above = k.t - bx.t, below = bx.b - k.b;
+        if (above > 0 && above >= below) bx.b = Math.min(bx.b, k.t); else if (below > 0) bx.t = Math.max(bx.t, k.b); else bx.b = bx.t;
       }
-      if (bx.b > bx.t && !covered) boxes.push(bx); }
+      if (bx.b - bx.t > 1) boxes.push(bx); }
     // 見出しは、改行を入れた所以外で折り返さない（「許可が / が」のような1字だけの行を見つける）
     if (e.tagName === "H1") { const tops = new Set([...range.getClientRects()].filter(q => q.width > 1).map(q => Math.round(q.top))); const want = e.querySelectorAll("br").length + 1; range.selectNodeContents(e); const all = new Set([...range.getClientRects()].filter(q => q.width > 1).map(q => Math.round(q.top))); if (all.size > want) out.overlap.push(sel(e) + " 見出しが " + all.size + " 行に折り返している（改行は " + want + " 行）"); range.selectNodeContents(tn); }
     // 押す所の文字は1行に収める（「録り直 / す」のような折り返しを見つける）
@@ -716,6 +723,43 @@ async def run_wide(gate, browser, base, w, h):
     await ctx.close()
 
 
+# 注意の行（自動の音量調整・読めないリンク）が出て中身が長くなった置く前の画面：送りながら、文字の重なりがないこと、
+# 録るボタンが押せること、貼り付けた帯の下にすき間がないこと（送られた中身が半分だけ見えない）を確かめる
+NOTES = [(1280, 600), (1366, 620), (360, 640), (360, 600), (320, 568), (390, 844)]
+async def run_notes(gate, browser, base, w, h):
+    ctx = await browser.new_context(viewport={"width": w, "height": h})
+    pg = await ctx.new_page()
+    await pg.goto(base + "index.html?mock=1&case=agc#d=zAAAA")
+    await pg.wait_for_selector("#app.idle [data-act=rec-solo]"); await settle(pg)
+    n = await pg.locator("#app .note").count()
+    if n < 2: gate.fail(f"{w}x{h} 注意あり", f"注意の行が {n} 件（2件のはず）")
+    gapb = await pg.evaluate("innerHeight - document.querySelector('#app .foot').getBoundingClientRect().bottom")
+    if gapb > 1: gate.fail(f"{w}x{h} 注意あり", f"録るボタンの帯の下に {gapb:.0f}px のすき間（送られた中身が透ける）")
+    top = await pg.evaluate("document.querySelector('#app').scrollHeight - document.querySelector('#app').clientHeight")
+    bad = []
+    for k in range(0, 5):
+        y = round(top * k / 4)
+        await pg.evaluate("(y) => { document.querySelector('#app').scrollTop = y; }", y)
+        ov = (await pg.evaluate(CHECK_JS))["overlap"]
+        if ov: bad.append(f"送り {y}px: " + " / ".join(ov[:2]))
+        if top <= 0: break
+    if bad: gate.fail(f"{w}x{h} 注意あり", "文字の重なり: " + " ｜ ".join(bad[:3]))
+    else: gate.ok(f"{w}x{h} 注意あり", f"送りながら調べて、文字の重なりなし（送れる量 {top}px、帯の下のすき間 {gapb:.0f}px）")
+    r = await pg.evaluate(IN_VIEW, "[data-act=rec-solo]")
+    if r != "ok": gate.fail(f"{w}x{h} 注意あり", f"録るボタンが {r}")
+    await pg.screenshot(path=os.path.join(SHOTS, f"notes_{w}x{h}_idle.png"))
+    # 送ってから録るボタンを押す：朱が広がる間、下の画面の写しが同じ送り位置にある（先頭へ飛ばない）
+    if top > 8:
+        await pg.evaluate("(y) => { document.querySelector('#app').scrollTop = y; }", top)
+        await pg.evaluate("document.querySelector('[data-act=rec-solo]').click()")
+        await pg.wait_for_selector("#app.rec")
+        gt = await pg.evaluate("(() => { const g = document.querySelector('.screen-ghost'); return g ? g.scrollTop : -1; })()")
+        if gt == -1: gate.ok(f"{w}x{h} 写し", "写しはすでに外れている（確かめられず）")
+        elif abs(gt - top) <= 2: gate.ok(f"{w}x{h} 写し", f"下の画面の写しは、送っていた位置のまま（{gt}px）")
+        else: gate.fail(f"{w}x{h} 写し", f"下の画面の写しが先頭へ飛ぶ（送り位置 {top} → {gt}）")
+    await ctx.close()
+
+
 async def main():
     os.makedirs(SHOTS, exist_ok=True)
     for f in os.listdir(SHOTS):
@@ -743,6 +787,11 @@ async def main():
                     await run_scrub(gate, browser, base, w, h)
                 except Exception as e:
                     gate.fail(f"{w}x{h} 時間のバー", f"操作の途中で止まった: {type(e).__name__}: {str(e).splitlines()[0]}")
+            for w, h in NOTES:
+                try:
+                    await run_notes(gate, browser, base, w, h)
+                except Exception as e:
+                    gate.fail(f"{w}x{h}", f"注意ありの確認の途中で止まった: {type(e).__name__}: {str(e).splitlines()[0]}")
             for w, h in WIDE:
                 try:
                     await run_wide(gate, browser, base, w, h)
