@@ -8,6 +8,10 @@ WAV = os.path.join(ROOT, "tests", "e2e-input-48k.wav")
 fails = []
 AUD = "(() => { const P = AudioBufferSourceNode.prototype, st = P.start; window.__audio = { active: 0 }; P.start = function (...a) { if (this.context instanceof AudioContext) { window.__audio.active++; this.addEventListener('ended', () => { window.__audio.active--; }); } return st.apply(this, a); }; })();"     # いま鳴っている音の数を、試験から数えられるようにする
 INIT = '(() => { const md = navigator.mediaDevices; if (!md) return; const g = md.getUserMedia.bind(md); md.getUserMedia = async (c) => { const s = await g(c); window.__testStream = s; return s; }; })();'
+# 鳴らし始めた音（AudioContext の AudioBufferSourceNode）を数える。今ある window.__audio の数え方に足す
+SRC_LOG = "(() => { const P = AudioBufferSourceNode.prototype; if (P.__logged) return; P.__logged = true; const st = P.start; P.start = function (...a) { if (this.context instanceof AudioContext && window.__audio.log) window.__audio.log.push(performance.now()); return st.apply(this, a); }; })()"
+SCRUB_NOW = """(() => { const b = document.querySelector('[data-scrub-bar]'), l = document.querySelector('[data-listen]');
+  return { now: b ? +b.getAttribute('aria-valuenow') : null, playing: l ? l.dataset.playing : null, active: window.__audio.active, loop: !!document.querySelector('[data-loop-line]') }; })()"""
 def ok(m): print("  ok  ", m)
 def ng(m): print("  NG  ", m); fails.append(m)
 
@@ -83,15 +87,65 @@ async def main():
             await pg.click("[data-act=play-all]"); await pg.wait_for_timeout(500); await pg.click("[data-act=play-all]")
             ok("帯だけ聴く・全体を聴くを押せた")
             await pg.click("[data-act=view]")
-            # 「◯◯だけ聴く」を押した直後（音を作っている間）に別の帯を選んだら、前の帯の音は鳴らさない
+            # 「◯◯だけ聴く」を押した直後（音を作っている間）に別の帯を選んだら、新しい帯の音に切り替わり、前の帯の音は鳴らさない
             await pg.wait_for_timeout(1700)
-            await pg.click("[data-act=play-band]")
-            await pg.click(".band-row[data-i='0']")
-            await pg.wait_for_timeout(1800)
+            await pg.evaluate("window.__audio.log = []")
+            await pg.evaluate(SRC_LOG)
+            await pg.click(".band-row[data-i='4']")      # まだ音を作っていない帯（アタック）を選ぶ
+            await pg.wait_for_timeout(300)
+            # 押した直後（アタックの音を作っている間）に土台を選ぶ。間をあけないよう、ページの中で続けて押す
+            await pg.evaluate("document.querySelector('[data-act=play-band]').click(); document.querySelector(\".band-row[data-i='0']\").click();")
+            try: await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === 'dodai'", timeout=15000)
+            except Exception: pass
+            await pg.wait_for_timeout(400)
             lab = (await pg.locator("[data-act=play-band]").text_content() or "").strip()
-            nprog = await pg.locator("[data-listen] .prog").count()
-            if lab == "土台だけ聴く" and nprog == 0: ok("聴くの準備中に帯を変えると、前の帯の音は鳴らない（表示と音が食い違わない）")
-            else: ng(f"聴くの準備中に帯を変えたあとの表示がおかしい（{lab!r}、進み具合の線 {nprog}）")
+            sel = (await pg.locator(".band-row[aria-pressed=true] .nm b").text_content() or "").strip()
+            st_ = await pg.evaluate("[document.querySelector('[data-listen]').dataset.playing, window.__audio.active, window.__audio.log.length]")
+            if lab == "止める" and sel == "土台" and st_[0] == "dodai" and st_[1] == 1 and st_[2] == 1:
+                ok("聴くの準備中に帯を変えると、新しい帯（土台）の音に切り替わり、前の帯（アタック）の音は鳴らない（鳴らした音は1つだけ）")
+            else: ng(f"聴くの準備中に帯を変えたあとがおかしい（ボタン {lab!r}・選択 {sel}・鳴っている {st_}）")
+            await pg.click("[data-act=play-band]")      # 止める
+            await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === ''", timeout=5000)
+            await pg.wait_for_timeout(200)
+            # 時間のバー：なぞって範囲を作る → 範囲より長く待っても鳴り続ける → 帯を変えても鳴り続け、表示が新しい帯 → やめる → 止める
+            bb = await pg.locator("[data-scrub-bar]").bounding_box()
+            y = bb["y"] + bb["height"] / 2
+            await pg.mouse.move(bb["x"] + bb["width"] * 0.2, y); await pg.mouse.down()
+            await pg.mouse.move(bb["x"] + bb["width"] * 0.45, y, steps=8); await pg.mouse.up()
+            try:
+                await pg.wait_for_selector("[data-loop-line]", timeout=3000)
+                await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === 'dodai'", timeout=15000)
+            except Exception: pass
+            line = (await pg.locator("[data-loop-line]").text_content() or "").strip() if await pg.locator("[data-loop-line]").count() else ""
+            lo, hi = await pg.evaluate("(() => { const b = document.querySelector('[data-scrub-bar]'), d = +b.getAttribute('aria-valuemax'); return [d * 0.2, d * 0.45]; })()")
+            if "をくり返し中" in line and await pg.locator("[data-act=loop-off]").count(): ok(f"バーをなぞると、範囲ができる（{line}）")
+            else: ng(f"バーをなぞっても範囲ができない（{line!r}）")
+            await pg.wait_for_timeout(int((hi - lo) * 1000) + 1200)       # 範囲より長く待つ
+            st_ = await pg.evaluate(SCRUB_NOW)
+            if st_["playing"] == "dodai" and st_["active"] == 1 and lo - 0.1 <= st_["now"] <= hi + 0.1:
+                ok(f"範囲（{lo:.1f}〜{hi:.1f}秒）より長く待っても鳴り続け、位置は範囲の中（{st_['now']}秒・鳴っている音 {st_['active']}）")
+            else: ng(f"範囲より長く待ったあとがおかしい（{st_}、範囲 {lo:.1f}〜{hi:.1f}）")
+            await pg.click(".band-row[data-i='2']")
+            try: await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === 'dou'", timeout=15000)
+            except Exception: pass
+            await pg.wait_for_timeout(500)
+            st_ = await pg.evaluate(SCRUB_NOW)
+            lab = (await pg.locator("[data-act=play-band]").text_content() or "").strip()
+            sel = (await pg.locator(".band-row[aria-pressed=true] .nm b").text_content() or "").strip()
+            if st_["playing"] == "dou" and st_["active"] == 1 and lab == "止める" and sel == "胴" and lo - 0.1 <= st_["now"] <= hi + 0.1 and st_["loop"]:
+                ok("くり返し中に帯を変えると、同じ範囲のまま新しい帯（胴）の音が鳴り、表示も胴（鳴っている音は1つ）")
+            else: ng(f"くり返し中に帯を変えたあとがおかしい（{st_}・ボタン {lab!r}・選択 {sel}）")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_loop.png"))
+            await pg.click("[data-act=loop-off]")
+            await pg.wait_for_timeout(700)
+            st_ = await pg.evaluate(SCRUB_NOW)
+            if not st_["loop"] and st_["playing"] == "dou" and st_["active"] == 1: ok("くり返しをやめると、範囲が消えて鳴り続ける")
+            else: ng(f"くり返しをやめたあとがおかしい（{st_}）")
+            await pg.click("[data-act=play-band]")
+            await pg.wait_for_timeout(300)
+            st_ = await pg.evaluate(SCRUB_NOW)
+            if st_["playing"] == "" and st_["active"] == 0: ok("止めると、鳴っている音は0")
+            else: ng(f"止めても音が残っている（{st_}）")
             # 保存していない結果を見ている間に、同じタブで持ち帰りのリンクを開いて戻っても、結果と録りかけが残る
             await pg.click("[data-act=share]"); await pg.wait_for_selector("[data-link]")
             link = await pg.get_attribute("[data-link]", "data-link")
@@ -318,6 +372,63 @@ async def main():
                 ng("このまま使った録音が、読み込み直しで消える")
             await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_quiet_result.png"))
             if errors: ng("小さい音の確認でエラー: " + " | ".join(errors[:5]))
+            await ctx.close(); await b.close()
+
+            print("== 120秒の録音（録りかけに直接入れて、読み込み直す）")
+            b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={WAV}"])
+            ctx = await b.new_context(viewport={"width": 360, "height": 740}, is_mobile=True, has_touch=True, permissions=["microphone"])
+            await ctx.add_init_script(AUD)
+            pg = await ctx.new_page(); errors = []
+            pg.on("pageerror", lambda e: errors.append("uncaught: " + str(e)))
+            await pg.goto(base + "index.html")
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            # 通しの確認と同じ音の、単体の区間とバンドの区間を、それぞれ 120 秒まで繰り返して並べる
+            await pg.evaluate("""async () => {
+              const st = await import('./js/store.js');
+              const buf = await (await fetch('tests/e2e-input-48k.wav')).arrayBuffer();
+              const i16 = new Int16Array(buf, 44, (buf.byteLength - 44) >> 1), sr = 48000;
+              const tile = (a, b) => { const seg = i16.subarray(a * sr, b * sr), out = new Float32Array(120 * sr);
+                for (let i = 0; i < out.length; i++) out[i] = seg[i % seg.length] / 32767; return out; };
+              await st.saveTakePcm('pending', 'solo', sr, tile(1.5, 8.5));
+              await new Promise(r => setTimeout(r, 20));
+              await st.saveTakePcm('pending', 'band', sr, tile(17, 26));
+            }""")
+            t_reload = time.time()
+            await pg.reload()
+            await pg.wait_for_selector(".band-row", timeout=60000)
+            t_result = time.time() - t_reload
+            await pg.wait_for_timeout(1500)
+            info = await pg.evaluate("""(() => { const b = document.querySelector('[data-scrub-bar]');
+              return { max: b && +b.getAttribute('aria-valuemax'), times: [...document.querySelectorAll('.scrub-t')].map(t => t.textContent.trim()),
+                env: performance.getEntriesByName('brd-scrub-env').map(e => +e.duration.toFixed(1)) }; })()""")
+            # タブを変えて単体の120秒も描く（押してから次のコマが描かれるまで）
+            lag = await pg.evaluate("""async () => { const t0 = performance.now(); document.querySelector('[data-act=src-solo]').click();
+              await new Promise(r => requestAnimationFrame(() => r())); return +(performance.now() - t0).toFixed(1); }""")
+            env2 = await pg.evaluate("performance.getEntriesByName('brd-scrub-env').map(e => +e.duration.toFixed(1))")
+            print(f"       読み込み直してから結果まで {t_result:.1f}秒（録りかけの読み込みと計算を含む）／棒の計算 {env2} ms／単体のタブに変えて描くまで {lag} ms")
+            if info["max"] and abs(info["max"] - 120) < 0.5 and info["times"] == ["0:00", "2:00"]: ok("120秒の録音で、バーが 0:00〜2:00 で出る")
+            else: ng(f"120秒の録音のバーがおかしい（{info}）")
+            if len(env2) >= 2 and max(env2) <= 200: ok(f"棒の計算は1回 200ms 以内（{env2} ms）")
+            else: ng(f"棒の計算が重い、または2回計算されていない（{env2}）")
+            if lag <= 400: ok(f"タブを変えてバーを描き替えるまで {lag}ms（固まらない）")
+            else: ng(f"タブを変えてからバーが出るまで {lag}ms かかる")
+            # 2分の録音でも、なぞると範囲ができて鳴る
+            await pg.locator("h1.lead").tap(); await pg.wait_for_timeout(200)
+            bb = await pg.locator("[data-scrub-bar]").bounding_box(); y = bb["y"] + bb["height"] / 2
+            await pg.mouse.move(bb["x"] + bb["width"] * 0.5, y); await pg.mouse.down()
+            await pg.mouse.move(bb["x"] + bb["width"] * 0.56, y, steps=6); await pg.mouse.up()
+            try:
+                await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing !== ''", timeout=20000)
+                await pg.wait_for_timeout(400)
+                st_ = await pg.evaluate(SCRUB_NOW)
+                if st_["loop"] and 59.5 <= st_["now"] <= 67.5 and st_["active"] == 1: ok(f"120秒の録音でも、なぞった範囲（約1:00〜）から鳴る（{st_['now']}秒）")
+                else: ng(f"120秒の録音でなぞったあとがおかしい（{st_}）")
+            except Exception as e:
+                ng("120秒の録音で、なぞっても鳴らない: " + str(e)[:120])
+            await pg.click("[data-act=play-band]"); await pg.wait_for_timeout(200)
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_120s.png"))
+            if errors: ng("120秒の確認でエラー: " + " | ".join(errors[:5]))
+            await pg.evaluate("import('./js/store.js').then(st => Promise.all([st.deleteTakePcm('pending', 'solo'), st.deleteTakePcm('pending', 'band')]))")
             await ctx.close(); await b.close()
     finally:
         srv.terminate()

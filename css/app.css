@@ -201,8 +201,33 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
 /* 「聴く」は小さい画面でも隠れないよう、送れる範囲の外（下）に固定する */
 .listen { margin-top: 8px; flex: none; display: flex; gap: 8px; }
 .listen .btn-paper { flex: 1; min-width: 0; }
-/* 再生の進み具合（下の辺の線）と、「次はここ」の脈 */
-.prog { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: currentColor; transform-origin: left; transform: scaleX(0); pointer-events: none; }
+/* 時間のバー：聴くボタンのすぐ上（送れる範囲の外）。選んでいる録音の音の大きさの形。押すとそこから、なぞるとその範囲をくり返す */
+/* 使い方・くり返しの1行は、バーの上に出す（範囲ができて行が高くなっても、指の下のバーが動かないように） */
+.scrub { margin-top: 8px; flex: none; display: flex; flex-direction: column-reverse; }
+.scrub-row { display: flex; align-items: center; gap: 8px; }
+.scrub-t { flex: none; font-weight: 700; font-size: 13px; line-height: 1; color: var(--weak); font-variant-numeric: tabular-nums; }
+.scrub-bar { position: relative; flex: 1; min-width: 0; height: 48px; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; outline: none; }
+.scrub-bar.k-solo { color: var(--paper); }
+.scrub-bar.k-band { color: var(--blue); }
+.scrub-bar:focus-visible { outline: 2px solid var(--paper); outline-offset: 2px; }
+/* 中の物は押す所ではない（押すのはバー全体） */
+.scrub-bar > * { pointer-events: none; cursor: default; }
+.scrub-bar::before { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--line); }
+.scrub-bar svg { position: absolute; left: 0; right: 0; top: 4px; bottom: 4px; width: 100%; height: calc(100% - 8px); }
+/* 範囲があるときは、範囲の外の棒を薄く、範囲の中を濃く（濃い方は clip-path で範囲だけ見せる） */
+.scrub-bar .sb-dim { opacity: 0; }
+.scrub-bar.looped .sb-dim { opacity: 0.32; }
+.scrub-sel { position: absolute; top: 0; bottom: 0; border: 1.5px solid currentColor; }
+.scrub-sel[hidden] { display: none; }
+/* 再生位置の線：transform で動かす。紙白の棒の上でも見えるよう、地の色でふちどる */
+.scrub-ph { position: absolute; left: -1px; top: 0; bottom: 0; width: 2px; background: var(--paper); box-shadow: 0 0 0 1px var(--ground); will-change: transform; }
+.scrub-foot { min-height: 20px; display: flex; align-items: center; gap: 12px; }
+.scrub-msg { flex: 1; min-width: 0; font-size: 12px; line-height: 1.6; color: var(--weak); }
+.scrub-msg.on { font-size: 13px; color: var(--paper); }
+.scrub-msg .num { font-weight: 700; font-size: 16px; }
+.scrub-foot .btn-line { height: 44px; flex: none; font-size: 13px; }
+.scrub + .listen { margin-top: 4px; }
+/* 「次はここ」の脈 */
 .pulse-ring { position: absolute; inset: 0; border: 2px solid var(--paper); opacity: 0; pointer-events: none; }
 .listen .btn-paper > span { display: inline-block; }
 .listen .btn-outline { width: 112px; flex: none; }
@@ -270,6 +295,8 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
   .lead { font-size: 32px; }
   .band-row { height: 44px; }
   .listen .btn-paper, .listen .btn-outline { height: 48px; }
+  .scrub-bar { height: 44px; }
+  .scrub { margin-top: 4px; }
   .foot2 .btn-line { height: 44px; }
   .btn-rec { height: 64px; }
   .rec-what { margin-top: 8px; }

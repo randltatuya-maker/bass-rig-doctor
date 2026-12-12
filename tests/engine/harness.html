@@ -11,7 +11,13 @@
 <button id="play">全体を聴く</button>
 <button id="playband">胴だけ聴く</button>
 <button id="stop">止める</button>
+<button id="playat">位置・範囲つきで聴く</button>
 <pre id="out"></pre>
+<script>
+  // いま鳴っている音の数（AudioContext で始めて、まだ終わっていない AudioBufferSourceNode。OfflineAudioContext の分は数えない）
+  (() => { const P = AudioBufferSourceNode.prototype, st = P.start; window.__audio = { active: 0, started: 0 };
+    P.start = function (...a) { if (this.context instanceof AudioContext) { window.__audio.active++; window.__audio.started++; this.addEventListener('ended', () => { window.__audio.active--; }); } return st.apply(this, a); }; })();
+</script>
 <script type="module">
   import { createEngine } from '../../js/engine.js';
   import { BANDS, N_POINTS, pointFreq } from '../../js/analysis.js';
@@ -41,6 +47,12 @@
   document.getElementById('play').onclick = playWith({});
   document.getElementById('playband').onclick = playWith({ bandId: 'dou' });
   document.getElementById('stop').onclick = () => eng.stop();
+  // 位置と範囲つきで鳴らす（ボタンを押す形で呼ぶ：利用者の操作の中で音を出すため）
+  H.next = {};
+  document.getElementById('playat').onclick = async () => {
+    try { await eng.play(H.take, H.next); } catch (e) { H.playErr = { code: e.code, message: e.message }; }
+  };
+  H.pos = () => eng.position();
   H.ready = true;
 </script>
 </body>

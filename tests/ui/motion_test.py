@@ -42,6 +42,9 @@ EXPECT_JS = r"""async (half) => {
   const r = (g) => { const x = Math.round(g); return String(Object.is(x, -0) ? 0 : x); };
   return { gaps: c.bands.map(b => r(b.gapDb)), words: c.bands.map(b => a.VERDICT_WORD[b.verdict]), worst: c.worst };
 }"""
+# 時間のバーの再生位置の線（左からの px と、transform の値）
+PH_JS = r"""() => { const ph = document.querySelector('#app .scrub-ph'), bar = document.querySelector('#app [data-scrub-bar]');
+  if (!ph || !bar) return { x: -1, tf: '' }; return { x: ph.getBoundingClientRect().left - bar.getBoundingClientRect().left, tf: ph.style.transform }; }"""
 READ_JS = r"""() => ({
   gaps: [...document.querySelectorAll('#app .band-row .gap')].map(s => s.firstChild.textContent.trim()),
   words: [...document.querySelectorAll('#app .band-row .vw')].map(s => s.firstChild.textContent.trim()),
@@ -125,6 +128,17 @@ async def js_click(pg, sel, wait_for=None):
       if (w) { const t0 = performance.now(); while (!document.querySelector(w) && performance.now() - t0 < 4000) await new Promise(r => setTimeout(r, 0)); }
       else await new Promise(r => setTimeout(r, 0));
       window.__frz = document.getAnimations(); window.__frz.forEach(a => a.pause()); return window.__frz.length; }""", [sel, wait_for])
+
+
+async def drag_bar(pg, f0, f1):
+    """時間のバーをなぞり、離した直後に動きを止めて返す"""
+    bb = await pg.locator("#app [data-scrub-bar]").bounding_box()
+    y = bb["y"] + bb["height"] / 2
+    await pg.mouse.move(bb["x"] + bb["width"] * f0, y); await pg.mouse.down()
+    await pg.mouse.move(bb["x"] + bb["width"] * f1, y, steps=6)
+    await pg.mouse.up()
+    await pg.evaluate(FREEZE_JS)
+    return await anims(pg)
 
 
 async def run_motion(gate, browser, base, w, h):
@@ -211,14 +225,22 @@ async def run_motion(gate, browser, base, w, h):
     await pg.click("[data-act=play-band]")
     await pg.wait_for_function("document.querySelector('[data-act=play-band]').textContent.includes('止める')")
     a = await anims(pg); allseen += a
-    prog = [x for x in a if "prog" in x["cls"].split()]
-    dur_ok = prog and abs(prog[0]["dur"] - 12000) < 50          # 見本の単体は 12 秒
-    gate.check(bool(dur_ok) and sum(1 for x in a if x["iter"] == "inf" and "selLine" in x["sel"]) == 2, f"{L} F 聴いている間", f"下の辺の線（長さ {prog[0]['dur'] if prog else '-'}ms ＝ 録音の秒数）と、破線の脈")
+    # 再生の位置は、時間のバーの線（engine.position() を毎フレーム読んで transform で動かす）。ボタンの下の線（.prog）はなくした
+    ph0 = await pg.evaluate(PH_JS); await pg.wait_for_timeout(500); ph1 = await pg.evaluate(PH_JS)
+    gate.check(ph1["x"] > ph0["x"] + 2 and ph1["tf"].startswith("translateX(") and await pg.locator(".prog").count() == 0 and sum(1 for x in a if x["iter"] == "inf" and "selLine" in x["sel"]) == 2,
+               f"{L} F 聴いている間", "時間のバーの再生位置の線が transform で進み、破線が脈打つ（ボタンの下の線はない）", f"{ph0}→{ph1}")
     await pg.click("[data-act=play-band]")
     await pg.wait_for_function("document.querySelector('[data-act=play-band]').textContent.includes('だけ聴く')")
     await settle(pg)
     a = await anims(pg)
-    gate.check(not any(x["iter"] == "inf" for x in a) and await pg.locator(".prog").count() == 0, f"{L} F 止めたら", "線も脈もすぐ消える")
+    gate.check(not any(x["iter"] == "inf" for x in a) and await pg.locator(".prog").count() == 0, f"{L} F 止めたら", "脈がすぐ消える")
+    # F2. 時間のバーをなぞって範囲を作る：出るときの動きは opacity だけ
+    a = await drag_bar(pg, 0.3, 0.6); allseen += a
+    gate.check(await pg.locator("[data-loop-line]").count() == 1 and all(not ((set(x["props"]) - META) - {"opacity"}) for x in a if "scrub" in x["cls"] or x["sel"].startswith("scrub")),
+               f"{L} F2 くり返しの範囲", "範囲と1行が出る（動きは opacity だけ）", json.dumps([(x["cls"], x["props"]) for x in a], ensure_ascii=False))
+    await pg.evaluate(THAW_JS); await settle(pg)
+    await pg.click("[data-act=loop-off]"); await settle(pg)
+    await pg.click("[data-act=play-band]"); await settle(pg)
     await pg.click("[data-act=src-band]")
 
     # D. 図で見る／言葉で見る
@@ -336,9 +358,13 @@ async def run_reduced(gate, browser, base, w, h):
     await pg.click("[data-act=play-band]")
     await pg.wait_for_function("document.querySelector('[data-act=play-band]').textContent.includes('止める')")
     a = await anims(pg)
-    gate.check(has(a, cls="prog", prop="transform") and not any(x["iter"] == "inf" for x in a), L, "進み具合の線（情報）は残り、脈打つ動きは止まっている")
+    ph0 = await pg.evaluate(PH_JS); await pg.wait_for_timeout(500); ph1 = await pg.evaluate(PH_JS)
+    gate.check(ph1["x"] > ph0["x"] + 2 and not any(x["iter"] == "inf" for x in a), L, "再生位置の線（情報）は動き、脈打つ動きは止まっている", f"{ph0}→{ph1}")
     seen += [x for x in a if "prog" not in x["cls"].split()]
     await pg.click("[data-act=play-band]")
+    seen += await drag_bar(pg, 0.2, 0.5)
+    gate.check(await pg.locator("[data-loop-line]").count() == 1, L, "なぞるとくり返しの範囲ができる")
+    await pg.evaluate(THAW_JS)
     await js_click(pg, "[data-act=view]"); seen += await anims(pg)
     await pg.evaluate(THAW_JS)
     moved = [f"{x['cls'] or x['tag']}:{x['props']}" for x in seen if (set(x["props"]) - META) - {"opacity"}]

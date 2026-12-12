@@ -101,6 +101,21 @@ export function synthMockAudio(opts = {}) {
   return { sampleRate: sr, solo, band };
 }
 
+// 再生の位置と範囲（engine.js と同じ決まり）。範囲が 0.5 秒より短ければくり返さない。offset が範囲の外なら start から
+function playSpan(dur, opts) {
+  let offset = Number(opts && opts.offset);
+  if (!Number.isFinite(offset)) offset = 0;
+  offset = Math.max(0, Math.min(dur, offset));
+  let loop = null;
+  const l = opts && opts.loop;
+  if (l && Number.isFinite(+l.start) && Number.isFinite(+l.end)) {
+    const s0 = Math.max(0, Math.min(dur, Math.min(+l.start, +l.end))), e0 = Math.max(0, Math.min(dur, Math.max(+l.start, +l.end)));
+    if (e0 - s0 >= 0.5) loop = { start: s0, end: e0 };
+  }
+  if (loop && (offset < loop.start || offset >= loop.end)) offset = loop.start;
+  return { offset, loop };
+}
+
 function mockError(code) {
   const msg = { denied: 'マイクの使用が許可されていません', insecure: 'https でないためマイクを使えません', nodevice: 'マイクが見つかりません' }[code] || 'マイクを開けません';
   const e = new Error(msg); e.code = code; return e;
@@ -114,7 +129,15 @@ export function createEngine(options = {}) {
   let audio = null;               // 合成した音（初回に作る）
   let opened = false, timer = null, takeKind = null, takeStart = 0, idleKind = 'solo';
   let sliceSpectra = null;        // 1秒ずつの図（'level' 用）
-  let ctx = null, src = null, playTimer = null, levelTick = 0;
+  let ctx = null, src = null, playTimer = null, levelTick = 0, playToken = 0, clock = null;
+
+  function stopSilently() {
+    let was = !!clock;
+    playToken++; clock = null;
+    if (src) { const s = src; src = null; try { s.onended = null; s.stop(); } catch (e) { /* 止まっている */ } was = true; }
+    if (playTimer) { clearTimeout(playTimer); playTimer = null; was = true; }
+    return was;
+  }
 
   function ensureAudio() {
     if (!audio) audio = synthMockAudio({ clip: testCase === 'clip' });
@@ -175,18 +198,22 @@ export function createEngine(options = {}) {
       return { kind, sampleRate: audio.sampleRate, pcm, analysis: analyzeTake(pcm, audio.sampleRate) };
     },
     async play(take, opts = {}) {
-      engine.stop();
+      stopSilently();          // 前の再生は知らせずに止める（engine.js と同じ）
+      const my = ++playToken;
       const bandId = opts.bandId || null;
-      const info = { playing: true, kind: take && take.kind || null, bandId };
       const dur = take && take.pcm ? take.pcm.length / take.sampleRate : 1;
+      const span = playSpan(dur, opts);
+      const info = { playing: true, kind: take && take.kind || null, bandId, duration: dur, offset: span.offset, loop: span.loop ? { ...span.loop } : null };
       try {
         const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
         if (!AC || !take || !take.pcm) throw new Error('no audio');
         if (!ctx) ctx = new AC();
         if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+        if (my !== playToken) return;          // 待っている間に止められた・別の再生が始まった
         const buf = ctx.createBuffer(1, take.pcm.length, take.sampleRate);
         buf.copyToChannel(take.pcm, 0);
         src = ctx.createBufferSource(); src.buffer = buf;
+        if (span.loop) { src.loop = true; src.loopStart = span.loop.start; src.loopEnd = span.loop.end; }
         let node = src;
         if (bandId) {
           const b = BANDS.find((x) => x.id === bandId);
@@ -197,20 +224,28 @@ export function createEngine(options = {}) {
         }
         node.connect(ctx.destination);
         const me = src;
-        src.onended = () => { if (src === me) { src = null; emit('play', { playing: false, kind: null, bandId: null }); } };
-        src.start();
+        src.onended = () => { if (src === me) { src = null; clock = null; emit('play', { playing: false, kind: null, bandId: null }); } };
+        clock = { dur, offset: span.offset, loop: span.loop, now: () => ctx.currentTime, t0: ctx.currentTime };
+        src.start(0, span.offset);
         emit('play', info);
       } catch (e) {
-        // 鳴らせない環境では、鳴ったことにして 'play' だけ流す
+        // 鳴らせない環境では、鳴ったことにして 'play' だけ流す（くり返しのときは止めるまで続ける）
+        if (my !== playToken) return;
+        const now = () => performance.now() / 1000;
+        clock = { dur, offset: span.offset, loop: span.loop, now, t0: now() };
         emit('play', info);
-        playTimer = setTimeout(() => { playTimer = null; emit('play', { playing: false, kind: null, bandId: null }); }, Math.min(dur, 30) * 1000);
+        if (!span.loop) playTimer = setTimeout(() => { playTimer = null; clock = null; emit('play', { playing: false, kind: null, bandId: null }); }, Math.max(0, dur - span.offset) * 1000);
       }
     },
+    // いま鳴っている位置（秒）。くり返しの折り返しも含める。鳴っていなければ null
+    position() {
+      const c = clock; if (!c) return null;
+      let t = c.offset + Math.max(0, c.now() - c.t0);
+      if (c.loop && t >= c.loop.end) { const L = c.loop.end - c.loop.start; t = c.loop.start + ((t - c.loop.start) % L); }
+      return Math.max(0, Math.min(c.dur, t));
+    },
     stop() {
-      let was = false;
-      if (src) { const s = src; src = null; try { s.onended = null; s.stop(); } catch (e) { /* 止まっている */ } was = true; }
-      if (playTimer) { clearTimeout(playTimer); playTimer = null; was = true; }
-      if (was) emit('play', { playing: false, kind: null, bandId: null });
+      if (stopSilently()) emit('play', { playing: false, kind: null, bandId: null });
     },
   };
   return engine;

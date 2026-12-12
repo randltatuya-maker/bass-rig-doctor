@@ -54,11 +54,19 @@ export function createEngine() // → Engine
 //   on(event, cb),  // → 解除する関数。
 //     // 'level' 約12回/秒：{ rmsDb, peakDb, clipping /*直近0.5秒に割れあり*/, spectrum /*Float32Array(N_POINTS) dB。直近約1秒*/ }
 //     // 'play'：{ playing: boolean, kind: 'solo'|'band'|null, bandId: string|null }
+//     //   鳴り始めた知らせ（playing:true）には、さらに { duration /*秒*/, offset /*秒。実際に鳴らし始めた位置*/, loop: { start, end } | null } が付く
 //   startTake(kind /*'solo'|'band'*/),   // 録り始める。open() の後だけ
 //   elapsed(),                           // 録音中の秒数
 //   async stopTake(),                    // → Take = { kind, sampleRate, pcm: Float32Array, analysis: TakeAnalysis }
-//   async play(take, opts),              // opts = { bandId?: string }。bandId があればその帯だけ（帯域通過フィルター）。
-//                                        // 帯だけのときは小さくなりすぎないよう音量を補う（上げすぎて割らない）。前の再生は止める
+//   async play(take, opts),              // opts = { bandId?: string, offset?: number, loop?: { start, end } }。
+//                                        // bandId があればその帯だけ（帯域通過フィルター）。
+//                                        // 帯だけのときは小さくなりすぎないよう音量を補う（上げすぎて割らない）。
+//                                        // offset：鳴らし始める位置（秒）。省くと 0。録音の外なら 0〜長さに丸める。
+//                                        // loop：くり返す範囲（秒）。録音の長さに丸め、start と end が逆なら入れ替える。
+//                                        //   end − start が 0.5 秒未満なら loop なしとして扱う。offset が範囲の外なら start から。
+//                                        //   AudioBufferSourceNode の loop・loopStart・loopEnd と start(0, offset) で鳴らす（止めるまで鳴り続ける）。
+//                                        // 前の再生・準備中の再生は取りやめる（知らせは出さずに入れ替える。playToken）
+//   position(),                          // いま鳴っている位置（秒）。くり返しの折り返しを含めて範囲の中の値。鳴っていなければ null
 //   stop(),                              // 再生を止める
 //   MAX_TAKE_SEC: 120,                   // 超えたら自動で止め、'level' と同じ経路で { autoStopped:true } を一度流す
 // }
@@ -106,4 +114,12 @@ export function shareUrl(code)                // → location.origin + location.
   - 数え上がる数字は、本当の文字（`.gap` の最初の文字）を最終の値のまま透明にし、上に重ねた `.tk` で数える。`.tk`・`.row-ghost`・`.screen-ghost`・`.vw-old`・`.row-flash`・`.pulse-ring` は動きの間だけの物で、終われば消える
   - 帯を選ぶ・聴く録音を選ぶは、作り直さずその場で書き換える（applySel）。図は大きさが変わったときだけ描き直す
   - 試験：tests/ui/motion_test.py（MOTION GATE）。試験で画面を確かめる前は、document.getAnimations() の有限の動きが0になるのを待つ
+- 時間のバー（追記 12/12）：結果（B・A とも）の聴くボタンのすぐ上、送れる範囲の外。録音のある結果だけに出す（持ち帰った記録には出さない）。
+  - 選んでいるタブの録音の音の大きさの形（棒 96 本。take.pcm の RMS を録音ごとに1回だけ計算して控える。紙白＝単体、青＝バンド）と、左右に 0:00 と長さ、再生位置の線
+  - 押す（8px 未満の動き）＝その場所へ。鳴っていればそこから続け、鳴っていなければ最後に使った鳴らし方（はじめは「帯だけ」）で鳴らす。範囲の外を押したら範囲を消す
+  - なぞる（8px 以上）＝その範囲をくり返す（0.5 秒未満なら押すと同じ）。「◯–◯ をくり返し中」と「くり返しをやめる」（data-act=loop-off）。やめると範囲を消し、鳴っていれば続ける
+  - 位置と範囲は録音ごとに覚える（録り直すと消える）。止めると位置を残し、最後まで鳴ったら 0 に戻す
+  - 帯を変えたとき：「帯だけ」で鳴っている・準備中なら、同じ位置・範囲のまま新しい帯の音へ。「全体」なら鳴らしたまま。タブを変えたら止める
+  - 再生位置の線は requestAnimationFrame で engine.position() を読み、transform で動かす（動きを減らす設定でも動かす）。範囲が出る動きは opacity だけ
+  - 目印：[data-scrub]・[data-scrub-bar]（role="slider"、左右の矢印で1秒、aria-valuenow は秒）・[data-scrub-foot]・[data-loop-line]。[data-listen] の data-playing ＝ いま鳴っている帯の id／all／空
 - スマホの手ざわり：viewport-fit=cover と safe-area、100dvh、タップの光を消す、:active の押した感じ、16px 未満の入力欄を作らない、overscroll-behavior。

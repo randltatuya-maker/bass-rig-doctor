@@ -89,9 +89,8 @@ export function snapshot(root) {
   g.classList.add('screen-ghost');
   g.setAttribute('aria-hidden', 'true'); g.inert = true;
   // 試験や操作が写しの方をつかまないよう、操作の目印と入力欄の名前を外す
-  g.querySelectorAll('[data-act],[data-time],[data-live-wait],[data-graph],[data-listen],[data-cards]').forEach((e) => {
-    for (const a of ['data-act', 'data-time', 'data-live-wait', 'data-graph', 'data-listen', 'data-cards']) e.removeAttribute(a);
-  });
+  const marks = ['data-act', 'data-time', 'data-live-wait', 'data-graph', 'data-listen', 'data-cards', 'data-scrub', 'data-scrub-bar', 'data-scrub-foot', 'data-loop-line'];
+  g.querySelectorAll(marks.map((a) => '[' + a + ']').join(',')).forEach((e) => { for (const a of marks) e.removeAttribute(a); });
   g.querySelectorAll('input[id],textarea[id]').forEach((e) => e.removeAttribute('id'));
   g.scrollTop = 0;
   return g;

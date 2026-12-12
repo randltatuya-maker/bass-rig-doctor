@@ -24,6 +24,8 @@ const OPEN_STRINGS = [['B', 30.87], ['E', 41.2], ['A', 55], ['D', 73.42], ['G', 
 const HZ_MARKS = [['200', 200], ['500', 500], ['1k', 1000], ['2k', 2000]];
 // 図の縦の幅（dB）と、音量の言葉の境目。見た目のための仮の値で、画面には数字として出さない
 const GRAPH_RANGE_DB = 60;
+// 時間のバー：棒の数（録音ごとに1回だけ計算して控える）、くり返しの最小の長さ（秒。engine と同じ）、なぞったとみなす動き（px）
+const SCRUB_BARS = 96, LOOP_MIN = 0.5, DRAG_PX = 8, SCRUB_FLOOR_DB = 48;
 const METER_FLOOR_DB = LEVELS.floor, METER_QUIET_DB = LEVELS.quiet, METER_LOUD_PEAK_DB = LEVELS.loudPeak;   // 境目は analysis.js にまとめてある
 
 const NOTE_TEXT = {
@@ -92,7 +94,9 @@ export function createUI(root, deps) {
     res: null, sel: 0, listenKind: 'band', playing: { playing: false, kind: null, bandId: null },
     venue: '', errorCode: null, items: [], confirmDel: null, share: null, status: '', enter: false, returnTo: null,
     // 動きのための控え：録り直す前の比べた結果（数字とバーを前の値から動かす）／結果の動きを始めるまでの待ち／置く前の画面の合図
-    prevComparison: null, enterDelay: 0, cue: null, playT0: 0,
+    prevComparison: null, enterDelay: 0, cue: null,
+    // 聴く：最後に使った鳴らし方（'band'＝選んでいる帯だけ／'all'＝全体）と、いま鳴らしている（準備中を含む）録音
+    lastStyle: 'band', nowTake: null,
   };
   try { const v = localStorage.getItem(VIEW_KEY); if (v === 'A' || v === 'B') S.view = v; } catch (e) { /* 使えなくても B のまま */ }
   let offLevel = null, offPlay = null, offLost = null, timeTimer = null, ro = null;
@@ -104,7 +108,16 @@ export function createUI(root, deps) {
     if (got.error) { S.errorCode = got.error; S.isMock = false; setMode('error'); return null; }
     S.engine = got.engine; S.isMock = !!got.isMock;
     offLevel = S.engine.on('level', onLevel);
-    offPlay = S.engine.on('play', (p) => { S.playing = p || { playing: false }; if (S.playing.playing) S.playT0 = performance.now(); if (S.mode === 'result') updateListen(); });
+    offPlay = S.engine.on('play', (p) => {
+      const was = S.playing;
+      S.playing = p || { playing: false };
+      if (!S.playing.playing) {
+        // 自分で止めたのではなく、最後まで鳴り終わった：次は頭から
+        if (was && was.playing && !selfStop && S.nowTake) scrubOf(S.nowTake).pos = 0;
+        if (!S.playWait) S.nowTake = null;
+      }
+      if (S.mode === 'result') { updateListen(); placeHead(); }
+    });
     try { offLost = S.engine.on('lost', onLost); } catch (e) { offLost = null; }
     return S.engine;
   }
@@ -208,7 +221,7 @@ export function createUI(root, deps) {
     document.documentElement.classList.toggle('is-rec', m === 'rec');
     if (deps.onRecording) deps.onRecording(m === 'rec');
     if (m !== 'idle' && m !== 'rec') releaseMic();
-    if (m !== 'result') { S.playWait = null; if (S.engine && S.engine.stop) { try { S.engine.stop(); } catch (e) { /* 止まっていてよい */ } } }   // 聴いたまま別の画面へ行かない
+    if (m !== 'result') { S.playWait = null; engStop(); }   // 聴いたまま別の画面へ行かない
     if (m !== 'idle' && m !== 'result' && m !== 'rec') S.held = null;
     syncHistory(m);
     render();
@@ -239,7 +252,18 @@ export function createUI(root, deps) {
   // 見ている結果が入れ替わるときは、鳴っている音も準備中の音も止める（前の録音が鳴り続けないように）
   function stopPlayback() {
     S.playWait = null;
-    if (S.engine && S.engine.stop) { try { S.engine.stop(); } catch (e) { /* 止まっていてよい */ } }
+    engStop();
+  }
+  // 再生を止める。鳴っていた位置は、その録音の位置として覚えておく（もう一度押すとそこから）
+  let selfStop = false;
+  function engStop() {
+    if (!S.engine || !S.engine.stop) return;
+    if (S.nowTake && S.playing.playing && typeof S.engine.position === 'function') {
+      const p = S.engine.position(); if (p !== null && p !== undefined) scrubOf(S.nowTake).pos = p;
+    }
+    selfStop = true;
+    try { S.engine.stop(); } catch (e) { /* 止まっていてよい */ } finally { selfStop = false; }
+    S.nowTake = null;
   }
   // 持ち帰った結果や一覧から開いた結果を閉じる。その前に見ていた「保存していない結果」があれば、そこへ戻る
   function closeToBase(status = '') {
@@ -261,7 +285,7 @@ export function createUI(root, deps) {
   }
   async function startTake(kind) {
     if (!(await openMic())) return;
-    if (S.engine.stop) S.engine.stop();
+    engStop();
     S.recKind = kind; S.wave = []; S.clipping = false; S.status = ''; S.held = null;
     try { S.engine.startTake(kind); } catch (e) { console.warn(e); return; }
     // 録るボタンを押した点から、朱が丸く広がる（前の画面の写しを下に置く）
@@ -512,7 +536,7 @@ ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status ==
       return `<p class="no-audio">${why}</p>`;
     }
     const L = listenState(r);
-    return `<div class="listen" data-listen>
+    return `${scrubHtml()}<div class="listen" data-listen data-playing="${esc(playingAttr())}">
   <button type="button" class="btn-paper" data-act="play-band">${L.bandInner}</button>
   <button type="button" class="btn-outline" data-act="play-all">${L.allInner}</button>
 </div>`;
@@ -667,6 +691,14 @@ ${footHtml(r)}`;
   }
 
   // ---- 描いた後：図・カード・入力 ----
+  // 選んでいる帯の行が、送れる範囲の外に隠れていたら、見える所まで送る（小さい画面で、注目する行が見えるように）
+  function revealSel() {
+    const box = root.querySelector('.res-scroll'); if (!box) return;
+    const el = box.querySelector('.band-row[aria-pressed="true"]'); if (!el) return;
+    const b = box.getBoundingClientRect(), r = el.getBoundingClientRect();
+    if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 4;
+    else if (r.top < b.top) box.scrollTop -= b.top - r.top + 4;
+  }
   function afterRender() {
     const boxes = root.querySelectorAll('[data-graph]');
     if (boxes.length && typeof ResizeObserver !== 'undefined') {
@@ -676,7 +708,8 @@ ${footHtml(r)}`;
     drawGraphs();
     if (S.mode === 'idle') { drawMeter(); drawWait(); const v = root.querySelector('#venue'); if (v) v.addEventListener('input', () => { S.venue = v.value; }); }
     if (S.mode === 'rec') { drawTime(); drawMeter(); drawWave(); }
-    if (S.mode === 'result') updateListen(true);
+    if (S.mode === 'result') revealSel();
+    if (S.mode === 'result') { updateListen(true); drawScrubState(); }
   }
   function drawGraphs() {
     root.querySelectorAll('[data-graph]').forEach((box) => {
@@ -810,29 +843,21 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     const b = root.querySelector('.brand'); if (b) b.textContent = S.clipping ? '音割れ' : '録音中';
   }
   // 「聴く」の2つのボタンを、その場で書き換える（作り直さない。文字が変わったら入れ替わる動き）。
-  // 鳴っている間は、そのボタンの下の辺に進み具合の線、帯だけ聴いている間は図の破線がゆっくり脈打つ
+  // 帯だけ聴いている間は、図の破線がゆっくり脈打つ
   function updateListen(fresh) {
     const l = root.querySelector('[data-listen]'); if (!l || !S.res || !S.res.takes) { breathe(false); return; }
     const L = listenState(S.res);
     const bb = l.querySelector('[data-act=play-band]'), ab = l.querySelector('[data-act=play-all]');
     const allLabel = L.allPlaying ? '止める' : '全体を聴く';
+    l.dataset.playing = playingAttr();
     for (const [btn, inner, label] of [[bb, L.bandInner, L.bandLabel], [ab, L.allInner, allLabel]]) {
-      btn.querySelectorAll('.prog').forEach((x) => x.remove());
       if (fresh || btn.textContent === label) continue;
       btn.querySelectorAll('.pulse-ring').forEach((x) => x.remove());
       btn.innerHTML = inner;
       M.swapIn(btn.querySelector('span'));
     }
-    const p = S.playing, on = L.bandPlaying ? bb : L.allPlaying ? ab : null;
-    if (on) {
-      const take = S.res.takes[p.kind] || S.res.takes[S.listenKind];
-      const dur = take && take.pcm && take.sampleRate ? (take.pcm.length / take.sampleRate) * 1000 : 0;
-      if (dur > 0) {
-        const bar = document.createElement('i'); bar.className = 'prog'; bar.setAttribute('aria-hidden', 'true'); on.appendChild(bar);
-        const a = M.anim(bar, [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { dur, easing: 'linear', info: true });
-        if (a) a.currentTime = Math.min(dur, Math.max(0, performance.now() - S.playT0));
-      }
-    }
+    // 再生の位置は、時間のバーの線で示す（ボタンの下の線は二重になるのでなくした）
+    if (S.playing.playing) runHead();
     breathe(L.bandPlaying);
   }
   // 帯だけ聴いている間だけ、図の上の破線をゆっくり脈打たせる
@@ -846,6 +871,201 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       if (a) breaths.push(a);
     });
   }
+
+  // ---- 時間のバー（聴く場所を選ぶ・同じ所をくり返す） ----
+  // 位置とくり返しの範囲は録音ごとに覚える（録り直すと録音が新しくなるので、位置と範囲も消える）
+  const scrubMem = new WeakMap(), envMem = new WeakMap();
+  function scrubOf(take) { let m = scrubMem.get(take); if (!m) { m = { pos: 0, loop: null }; scrubMem.set(take, m); } return m; }
+  function curTake() { const r = S.res; return r && r.takes ? r.takes[S.listenKind] || null : null; }
+  const takeDur = (t) => t.pcm.length / t.sampleRate;
+  // 試験と読み上げのため：いま鳴っている音（帯の id／all／空）
+  function playingAttr() { const p = S.playing; return p && p.playing ? (p.bandId || 'all') : ''; }
+  // その録音がいま鳴っている・準備中か。そのときの鳴らし方（帯の id か null）
+  function activeStyle(take) {
+    if (S.nowTake !== take) return { on: false, playing: false, bandId: null };
+    if (S.playWait) return { on: true, playing: false, bandId: S.playWait.bandId || null };
+    if (S.playing.playing) return { on: true, playing: true, bandId: S.playing.bandId || null };
+    return { on: false, playing: false, bandId: null };
+  }
+  // 選んでいる録音を、覚えている位置・範囲から鳴らす。bandId があればその帯だけ
+  async function startPlay(bandId) {
+    const take = curTake(); if (!take) return;
+    if (!S.engine && !(await ensureEngine())) return;      // engine があれば待たずに進む（表示をこの場で「切り替え中」にするため）
+    const st = scrubOf(take), dur = takeDur(take);
+    if (st.pos >= dur - 0.05) st.pos = st.loop ? st.loop.start : 0;
+    S.lastStyle = bandId ? 'band' : 'all';
+    const wait = { bandId: bandId || null };
+    S.playWait = wait; S.nowTake = take;
+    S.playing = { playing: false, kind: null, bandId: null };     // 前の音は engine が知らせずに止める。表示もここで止めた形にする
+    // 「準備中」の表示は、すぐ鳴らせなかったときだけ（控えのある帯や全体は、描く前に鳴り始める）
+    requestAnimationFrame(() => { if (S.playWait === wait && S.mode === 'result') updateListen(); });
+    placeHead();
+    const opts = { offset: st.pos, loop: st.loop ? { start: st.loop.start, end: st.loop.end } : null };
+    if (bandId) opts.bandId = bandId;
+    try { await S.engine.play(take, opts); }
+    catch (e) { console.warn(e); }
+    finally { if (S.playWait === wait) { S.playWait = null; if (!S.playing.playing && S.nowTake === take) S.nowTake = null; if (S.mode === 'result') updateListen(); } }
+  }
+  // 音の大きさの形：棒の数ぶんの RMS（dB）を、録音ごとに1回だけ計算して控える
+  function envelope(take) {
+    let e = envMem.get(take); if (e) return e;
+    const t0 = performance.now();
+    const x = take.pcm, n = x.length, out = new Float32Array(SCRUB_BARS), db = new Float32Array(SCRUB_BARS);
+    let top = -200;
+    for (let b = 0; b < SCRUB_BARS; b++) {
+      const i0 = Math.floor(b * n / SCRUB_BARS), i1 = Math.max(i0 + 1, Math.floor((b + 1) * n / SCRUB_BARS));
+      let sq = 0;
+      for (let i = i0; i < i1 && i < n; i++) { const v = x[i]; sq += v * v; }
+      db[b] = 10 * Math.log10(Math.max(sq / (i1 - i0), 1e-20));
+      if (db[b] > top) top = db[b];
+    }
+    // いちばん大きい所を1として、そこから SCRUB_FLOOR_DB 下までを高さにする（見た目のための値。画面に数字は出さない）
+    for (let b = 0; b < SCRUB_BARS; b++) out[b] = Math.max(0.06, Math.min(1, (db[b] - (top - SCRUB_FLOOR_DB)) / SCRUB_FLOOR_DB));
+    envMem.set(take, out);
+    try { performance.measure('brd-scrub-env', { start: t0, end: performance.now() }); } catch (err) { /* なくてもよい */ }
+    return out;
+  }
+  function barsPath(env) {
+    let d = '';
+    for (let i = 0; i < env.length; i++) { const h = env[i] * 100, y = (100 - h) / 2; d += `M${(i + 0.18).toFixed(2)} ${y.toFixed(1)}h0.64v${h.toFixed(1)}h-0.64z`; }
+    return d;
+  }
+  function scrubInner(take) {
+    const env = envelope(take), d = barsPath(env), dur = takeDur(take), k = take.kind === 'solo' ? 'solo' : 'band';
+    const svg = (cls) => `<svg class="${cls}" viewBox="0 0 ${SCRUB_BARS} 100" preserveAspectRatio="none" aria-hidden="true"><path d="${d}" fill="currentColor"/></svg>`;
+    return `<div class="scrub-row">
+    <span class="num scrub-t">0:00</span>
+    <div class="scrub-bar k-${k}" data-scrub-bar role="slider" tabindex="0" aria-label="${k === 'solo' ? 'ベース単体' : 'バンド全体'}の聴く場所。押すとそこから鳴り、なぞるとその範囲をくり返す" aria-valuemin="0" aria-valuemax="${dur.toFixed(1)}" aria-valuenow="0" aria-valuetext="0:00">
+      ${svg('sb-dim')}${svg('sb-on')}<i class="scrub-sel" aria-hidden="true" hidden></i><i class="scrub-ph" aria-hidden="true"></i>
+    </div>
+    <span class="num scrub-t">${mmss(dur)}</span>
+  </div>
+  <div class="scrub-foot" data-scrub-foot></div>`;
+  }
+  function scrubHtml() {
+    const take = curTake(); if (!take) return '';
+    return `<div class="scrub" data-scrub>${scrubInner(take)}</div>`;
+  }
+  // バーを、選んでいる録音の物に描き替える（タブを変えたとき）
+  function drawScrub() {
+    const box = root.querySelector('[data-scrub]'), take = curTake(); if (!box || !take) return;
+    box.innerHTML = scrubInner(take);
+    drawScrubState();
+  }
+  // 範囲（棒を濃く・外を薄く・枠）と、下の1行。range があればそれを仮の範囲として出す（なぞっている途中）
+  let footKey = null;
+  function drawScrubState(range) {
+    const bar = root.querySelector('[data-scrub-bar]'), take = curTake(); if (!bar || !take) return;
+    const st = scrubOf(take), dur = takeDur(take), L = range || st.loop;
+    const on = bar.querySelector('.sb-on'), sel = bar.querySelector('.scrub-sel');
+    const wasShown = !sel.hidden;
+    if (L) {
+      const a = (L.start / dur) * 100, b = (L.end / dur) * 100;
+      on.style.clipPath = `inset(0 ${(100 - b).toFixed(2)}% 0 ${a.toFixed(2)}%)`;
+      sel.style.left = a.toFixed(2) + '%'; sel.style.width = Math.max(0, b - a).toFixed(2) + '%';
+      sel.hidden = false;
+      if (!wasShown && !range) M.anim(sel, [{ opacity: 0 }, { opacity: 1 }], { dur: M.ms('fade') });
+    } else { on.style.clipPath = ''; sel.hidden = true; }
+    bar.classList.toggle('looped', !!L);
+    // 下の1行：範囲がなければ使い方、あれば「◯–◯ をくり返し中」と「くり返しをやめる」
+    const foot = root.querySelector('[data-scrub-foot]');
+    const key = st.loop ? `${mmss(st.loop.start)}–${mmss(st.loop.end)}` : '';
+    if (foot && (foot.dataset.key !== key || !foot.firstChild)) {
+      foot.dataset.key = key;
+      foot.innerHTML = st.loop
+        ? `<p class="scrub-msg on" data-loop-line><span class="num">${key}</span> をくり返し中</p><button type="button" class="btn-line" data-act="loop-off">くり返しをやめる</button>`
+        : '<p class="scrub-msg">押すとそこから鳴る。なぞると範囲をくり返す。</p>';
+      if (footKey !== null && footKey !== key) M.anim(foot, [{ opacity: 0 }, { opacity: 1 }], { dur: M.ms('fade') });
+      revealSel();       // 行の高さが変わって、選んでいる帯の行が隠れたら、見える所まで送る
+    }
+    footKey = key;
+    placeHead();
+  }
+  // 再生位置の線（transform で動かす）。鳴っていないときは覚えている位置に置く
+  function placeHead() {
+    const bar = root.querySelector('[data-scrub-bar]'), take = curTake(); if (!bar || !take) return;
+    const ph = bar.querySelector('.scrub-ph'); if (!ph) return;
+    const dur = takeDur(take), pos = Math.max(0, Math.min(dur, scrubOf(take).pos || 0)), W = bar.clientWidth;
+    ph.style.transform = `translateX(${((pos / dur) * W).toFixed(1)}px)`;
+    bar.setAttribute('aria-valuenow', pos.toFixed(1));
+    const st = scrubOf(take);
+    const txt = `${mmss(Math.floor(pos))} / ${mmss(dur)}` + (st.loop ? `、${mmss(st.loop.start)}–${mmss(st.loop.end)} をくり返し中` : '');
+    if (bar.getAttribute('aria-valuetext') !== txt) bar.setAttribute('aria-valuetext', txt);
+  }
+  // 鳴っている間は、毎フレーム engine.position() を読んで線を動かす（動きを減らす設定でも動かす。情報なので）
+  let headRaf = 0;
+  function runHead() {
+    if (headRaf) return;
+    const step = () => {
+      headRaf = 0;
+      if (S.mode !== 'result' || !S.playing.playing || !S.engine || typeof S.engine.position !== 'function') { placeHead(); return; }
+      const p = S.engine.position();
+      if (p !== null && p !== undefined && S.nowTake) scrubOf(S.nowTake).pos = p;
+      placeHead();
+      headRaf = requestAnimationFrame(step);
+    };
+    headRaf = requestAnimationFrame(step);
+  }
+  // 押す（その場所へ移る）。鳴っていればそこから続け、鳴っていなければ最後に使った鳴らし方で鳴らす
+  function seekTo(t, { silent = false } = {}) {
+    const take = curTake(); if (!take) return;
+    const st = scrubOf(take), dur = takeDur(take);
+    t = Math.max(0, Math.min(dur, t));
+    if (st.loop && (t < st.loop.start || t >= st.loop.end)) st.loop = null;     // 範囲の外を押したら、範囲を消してそこから
+    st.pos = t;
+    drawScrubState();
+    const a = activeStyle(take);
+    if (a.on) return startPlay(a.bandId);
+    if (silent) return;
+    return startPlay(S.lastStyle === 'all' ? null : S.res.comparison.bands[S.sel].id);
+  }
+  // なぞった範囲をくり返す
+  function loopRange(t0, t1) {
+    const take = curTake(); if (!take) return;
+    const st = scrubOf(take), dur = takeDur(take);
+    const a = Math.max(0, Math.min(t0, t1)), b = Math.min(dur, Math.max(t0, t1));
+    if (b - a < LOOP_MIN) return seekTo(t0);           // 短すぎる範囲は「押す」として扱う
+    st.loop = { start: a, end: b }; st.pos = a;
+    drawScrubState();
+    const act0 = activeStyle(take);
+    return startPlay(act0.on ? act0.bandId : (S.lastStyle === 'all' ? null : S.res.comparison.bands[S.sel].id));
+  }
+  // 指・マウスで動かす：setPointerCapture、2本目の指は無視、8px 以上動いたら「なぞる」
+  let drag = null;
+  const timeAt = (bar, x) => { const r = bar.getBoundingClientRect(), take = curTake(); return Math.max(0, Math.min(1, (x - r.left) / Math.max(1, r.width))) * takeDur(take); };
+  root.addEventListener('pointerdown', (ev) => {
+    const bar = ev.target.closest && ev.target.closest('[data-scrub-bar]');
+    if (!bar || !root.contains(bar) || drag || !ev.isPrimary || (ev.pointerType === 'mouse' && ev.button !== 0)) return;
+    try { bar.setPointerCapture(ev.pointerId); } catch (e) { /* なくてもよい */ }
+    drag = { id: ev.pointerId, bar, x0: ev.clientX, moved: false };
+  });
+  root.addEventListener('pointermove', (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    if (!drag.moved && Math.abs(ev.clientX - drag.x0) >= DRAG_PX) drag.moved = true;
+    if (drag.moved && drag.bar.isConnected) { const a = timeAt(drag.bar, drag.x0), b = timeAt(drag.bar, ev.clientX); drawScrubState({ start: Math.min(a, b), end: Math.max(a, b) }); }
+  });
+  const endDrag = (ev, commit) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    const d = drag; drag = null;
+    if (!d.bar.isConnected || S.mode !== 'result') return;
+    if (!commit) { drawScrubState(); return; }
+    const t0 = timeAt(d.bar, d.x0);
+    if (d.moved) loopRange(t0, timeAt(d.bar, ev.clientX)); else seekTo(t0);
+  };
+  root.addEventListener('pointerup', (ev) => endDrag(ev, true));
+  root.addEventListener('pointercancel', (ev) => endDrag(ev, false));
+  root.addEventListener('lostpointercapture', (ev) => { if (drag && ev.pointerId === drag.id) endDrag(ev, false); });
+  // キーボード：左右の矢印で1秒ずつ（鳴っていれば、そこから続ける）
+  root.addEventListener('keydown', (ev) => {
+    const bar = ev.target.closest && ev.target.closest('[data-scrub-bar]'); if (!bar) return;
+    const take = curTake(); if (!take) return;
+    const step = ev.key === 'ArrowRight' || ev.key === 'ArrowUp' ? 1 : ev.key === 'ArrowLeft' || ev.key === 'ArrowDown' ? -1 : 0;
+    if (!step) return;
+    ev.preventDefault();
+    const a = activeStyle(take), st = scrubOf(take);
+    if (a.playing && typeof S.engine.position === 'function') { const p = S.engine.position(); if (p !== null && p !== undefined) st.pos = p; }
+    seekTo(st.pos + step, { silent: true });
+  });
 
   // ---- 動き（決まりは js/motion.js の先頭） ----
   // 描いた直後に、その場面の動きを付ける
@@ -1047,28 +1267,44 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
         const old = S.sel, i = +el.dataset.i;
         if (i === old) return;
         S.sel = i;
-        // 鳴っている音も、準備中の音も止める（選んだ帯と、聴いている音が食い違わないように）
-        if (S.engine && (S.playing.playing || S.playWait)) { S.playWait = null; S.engine.stop(); }
-        return applySel(old, i);       // 作り直さず、その場で書き換える
+        // 「帯だけ」で鳴っている・準備中なら、同じ位置・同じ範囲のまま新しい帯の音に切り替える
+        // （選んだ帯と、聴いている音が食い違わないように）。「全体」で鳴っているときは、鳴らしたまま選択だけ変える
+        const bandOn = (S.playing.playing && S.playing.bandId) || (S.playWait && S.playWait.bandId);
+        let pr = null;
+        if (bandOn && S.engine && S.res && S.res.takes) {
+          const take = S.nowTake || curTake();
+          if (take && S.playing.playing && typeof S.engine.position === 'function') { const p = S.engine.position(); if (p !== null && p !== undefined) scrubOf(take).pos = p; }
+          pr = startPlay(S.res.comparison.bands[i].id);     // 前の帯の音はここで止まる
+        }
+        applySel(old, i);       // 作り直さず、その場で書き換える
+        return pr;
       }
       case 'src-solo': case 'src-band': {
-        S.listenKind = name.slice(4);
-        if (S.engine && (S.playing.playing || S.playWait)) { S.playWait = null; S.engine.stop(); updateListen(); }
+        const next = name.slice(4);
+        if (S.engine && (S.playing.playing || S.playWait)) { S.playWait = null; engStop(); }
+        S.listenKind = next;
+        updateListen();
         const tabs = root.querySelector('.src-tabs');
         if (tabs) { tabs.dataset.on = S.listenKind; tabs.querySelectorAll('[data-act^=src-]').forEach((t) => t.setAttribute('aria-pressed', String(t.dataset.act === name))); }
+        drawScrub();       // バーを、選んだ録音の物に描き替える
         return;
       }
       case 'play-band': case 'play-all': {
         const r = S.res; if (!r || !r.takes) return;
         if (!(await ensureEngine())) return;
         const bandId = name === 'play-band' ? r.comparison.bands[S.sel].id : null;
-        if (S.playing.playing && (S.playing.bandId || null) === bandId) { S.engine.stop(); return; }
-        if (S.playWait && (S.playWait.bandId || null) === bandId) { S.playWait = null; S.engine.stop(); updateListen(); return; }   // 準備中にもう一度押したら取りやめ
-        const wait = { bandId };
-        S.playWait = wait; updateListen();
-        try { await S.engine.play(r.takes[S.listenKind], bandId ? { bandId } : {}); }
-        catch (e) { console.warn(e); }
-        finally { if (S.playWait === wait) { S.playWait = null; if (S.mode === 'result') updateListen(); } }
+        if (S.playing.playing && (S.playing.bandId || null) === bandId) { engStop(); placeHead(); return; }
+        if (S.playWait && (S.playWait.bandId || null) === bandId) { S.playWait = null; engStop(); updateListen(); return; }   // 準備中にもう一度押したら取りやめ
+        return startPlay(bandId);
+      }
+      case 'loop-off': {      // くり返しをやめる：範囲を消し、鳴っていればそのまま続ける
+        const take = curTake(); if (!take) return;
+        const st = scrubOf(take); if (!st.loop) return;
+        const active = activeStyle(take);
+        if (active.playing && typeof S.engine.position === 'function') { const p = S.engine.position(); if (p !== null && p !== undefined) st.pos = p; }
+        st.loop = null;
+        drawScrubState();
+        if (active.on) return startPlay(active.bandId);
         return;
       }
       case 'save': S.status = ''; return setMode('save');
@@ -1116,7 +1352,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       }
       case 'new':
         S.status = ''; S.held = null;
-        if (S.engine) S.engine.stop();
+        S.playWait = null; engStop();
         stripHash();
         if (S.res && !S.res.live) {     // 持ち帰った結果・記録を閉じるだけ（録りかけには触らない）
           if (S.res.source === 'shared') rememberShared(null);

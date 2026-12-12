@@ -143,6 +143,69 @@ def run_case(browser, port, mode):
     check(page.evaluate('H.playErr') is None, f"再生のエラーなし（{page.evaluate('H.playErr')}）")
     check(page.evaluate("H.tryCode(() => H.eng.play(H.take, { bandId: 'xxx' }))") == 'badband', '知らない bandId は code=badband')
 
+    # 4b) 位置と範囲（offset・loop・position()）。H.take は約3秒のバンドの録音
+    check(page.evaluate('H.pos()') is None, '鳴っていないとき position() は null')
+    dur = page.evaluate('H.take.pcm.length / H.take.sampleRate')
+
+    def play_at(opts, wait_band=None):
+        n = page.evaluate('H.plays.length')
+        page.evaluate(f'H.next = {opts}')
+        page.click('#playat')
+        ok_ = wait_js(page, f"H.plays.slice({n}).some(p => p.playing)", 10)
+        return page.evaluate(f"H.plays.slice({n}).filter(p => p.playing).pop() || null") if ok_ else None
+
+    for label, extra in (('全体', ''), ('帯だけ（太さ）', ", bandId: 'futosa'")):
+        ev = play_at('{ offset: 1.2' + extra + ' }')
+        check(ev is not None and abs(ev.get('offset', -1) - 1.2) < 1e-6 and abs(ev.get('duration', 0) - dur) < 1e-6 and ev.get('loop') is None
+              and ev['kind'] == 'band' and ev['bandId'] == (None if not extra else 'futosa'),
+              f"[{label}] offset 1.2秒から鳴り、'play' に duration・offset・loop が付く（{ev}）")
+        p0 = page.evaluate('H.pos()'); time.sleep(0.5); p1 = page.evaluate('H.pos()')
+        check(p0 is not None and 1.15 <= p0 <= 1.5 and p1 is not None and 0.3 <= p1 - p0 <= 0.75,
+              f'[{label}] position() が offset から時間とともに進む（{p0} → {p1}）')
+        check(page.evaluate('window.__audio.active') == 1, f"[{label}] 鳴っている音は1つ（{page.evaluate('window.__audio.active')}）")
+        # くり返し：0.6〜1.4秒。offset が範囲の外（0）なら start から
+        ev = play_at('{ offset: 0, loop: { start: 0.6, end: 1.4 }' + extra + ' }')
+        check(ev is not None and ev.get('loop') == {'start': 0.6, 'end': 1.4} and abs(ev.get('offset', -1) - 0.6) < 1e-6,
+              f"[{label}] loop つきでは 'play' に loop が付き、範囲の外の offset は start になる（{ev}）")
+        lp = page.evaluate('H.eng._lastPlay')
+        check(lp and lp.get('loop') == {'start': 0.6, 'end': 1.4}, f'[{label}] AudioBufferSourceNode の loopStart・loopEnd に渡した（{lp and lp.get("loop")}）')
+        n_ev = page.evaluate('H.plays.length')
+        samples = []
+        t_end = time.time() + 2.2              # 範囲の長さ（0.8秒）と、録音の終わりまで（約1.8秒）より長く待つ
+        while time.time() < t_end:
+            samples.append(page.evaluate('H.pos()')); time.sleep(0.07)
+        inside = all(x is not None and 0.6 - 1e-6 <= x <= 1.4 + 1e-6 for x in samples)
+        wrapped = any(samples[i + 1] < samples[i] - 0.2 for i in range(len(samples) - 1))
+        check(inside and wrapped, f'[{label}] end を過ぎると start へ折り返し、position() はいつも範囲の中（{min(samples):.2f}〜{max(samples):.2f}、折り返し {"あり" if wrapped else "なし"}）')
+        check(page.evaluate(f'H.plays.length') == n_ev and page.evaluate('window.__audio.active') == 1,
+              f"[{label}] 録音の終わりより長く待っても、止まらずに鳴り続けている（'play' の知らせなし・鳴っている音 {page.evaluate('window.__audio.active')}）")
+        # play を呼び直すと、前の音は止まる（知らせなしで入れ替わる）
+        started = page.evaluate('window.__audio.started')
+        ev = play_at('{ offset: 2.0' + extra + ' }')
+        time.sleep(0.15)
+        check(ev is not None and page.evaluate('window.__audio.started') == started + 1 and page.evaluate('window.__audio.active') == 1,
+              f"[{label}] play を呼び直すと前の音は止まり、鳴っているのは新しい音だけ（{page.evaluate('window.__audio.active')}）")
+        p2 = page.evaluate('H.pos()')
+        check(p2 is not None and 2.0 <= p2 <= 2.5, f'[{label}] 呼び直した音の位置（{p2}）')
+    # 範囲が 0.5 秒未満ならくり返さない／範囲の外の offset は丸める
+    ev = play_at('{ offset: 0.2, loop: { start: 1.0, end: 1.3 } }')
+    check(ev is not None and ev.get('loop') is None and abs(ev['offset'] - 0.2) < 1e-6, f"0.5秒未満の範囲はくり返しなし（{ev}）")
+    ev = play_at('{ offset: -5 }')
+    check(ev is not None and ev['offset'] == 0, f"負の offset は 0 に丸める（{ev and ev['offset']}）")
+    ev = play_at('{ offset: 2.5, loop: { start: 9, end: 0.5 } }')
+    check(bool(ev and ev.get('loop') and ev['loop']['start'] == 0.5 and abs(ev['loop']['end'] - dur) < 1e-6 and abs(ev['offset'] - 2.5) < 1e-6),
+          f"範囲は録音の長さに丸め、start と end の逆も直す（{ev and ev.get('loop')}）")
+    page.click('#stop')
+    time.sleep(0.15)
+    check(page.evaluate('H.pos()') is None and page.evaluate('window.__audio.active') == 0, 'stop() で止まり、position() は null')
+    # 準備中（帯の音を作っている間）に play を呼び直すと、前の分は鳴らない
+    page.evaluate("H.next = { bandId: 'dou', offset: 0.5 }; document.getElementById('playat').click(); H.next = { bandId: 'shin', offset: 0.5, loop: { start: 0.5, end: 1.5 } }; document.getElementById('playat').click();")
+    ok2 = wait_js(page, "H.plays.length && H.plays[H.plays.length-1].playing && H.plays[H.plays.length-1].bandId === 'shin'", 10)
+    time.sleep(0.3)
+    bands = page.evaluate("H.plays.slice(-3).map(p => p.bandId)")
+    check(bool(ok2) and page.evaluate('window.__audio.active') == 1 and 'dou' not in bands, f"準備中に呼び直すと、前の帯（胴）は鳴らず、新しい帯（芯）だけ鳴る（{bands}）")
+    page.click('#stop')
+
     # 5) 最後まで再生すると {playing:false} が流れる（短い録音で）
     page.evaluate("H.eng.startTake('solo')")
     time.sleep(0.6)

@@ -86,7 +86,10 @@ CHECK_JS = r"""
     if (real < 11) out.small.push(sel(e) + " " + real.toFixed(1) + "px");
     const br = isSvg ? e.getBoundingClientRect() : rr; const lines = isSvg ? 1 : Math.max(1, Math.round(br.height / (parseFloat(cs.lineHeight) || fs * 1.5)));
     const slack = isSvg ? real * 0.1 : Math.max(0, (br.height / lines - fs) / 2);
-    boxes.push({e, l: br.left + 1, r: br.right - 1, t: br.top + slack + 1, b: br.bottom - slack - 1});
+    // 送る箱の中の文字は、箱の見えている範囲に切り取ってから重なりを調べる（箱の外へ送られて見えていない部分は、ほかの文字と重ならない）
+    { const bx = {e, l: br.left + 1, r: br.right - 1, t: br.top + slack + 1, b: br.bottom - slack - 1};
+      if (V.sc) { bx.t = Math.max(bx.t, V.t); bx.b = Math.min(bx.b, V.b); }
+      if (bx.b > bx.t) boxes.push(bx); }
     // 見出しは、改行を入れた所以外で折り返さない（「許可が / が」のような1字だけの行を見つける）
     if (e.tagName === "H1") { const tops = new Set([...range.getClientRects()].filter(q => q.width > 1).map(q => Math.round(q.top))); const want = e.querySelectorAll("br").length + 1; range.selectNodeContents(e); const all = new Set([...range.getClientRects()].filter(q => q.width > 1).map(q => Math.round(q.top))); if (all.size > want) out.overlap.push(sel(e) + " 見出しが " + all.size + " 行に折り返している（改行は " + want + " 行）"); range.selectNodeContents(tn); }
     // 押す所の文字は1行に収める（「録り直 / す」のような折り返しを見つける）
@@ -297,6 +300,7 @@ async def run_viewport(gate, browser, base, w, h):
     await pg.wait_for_selector("#app.result")
     await pg.wait_for_timeout(500)
     if not await pg.locator("[data-act=play-band]").count(): gate.fail(f"{w}x{h}", "記録から開いた結果で、残した録音を聴けない")
+    if not await pg.locator("#app [data-scrub-bar]").count(): gate.fail(f"{w}x{h}", "記録から開いた結果（録音あり）に時間のバーがない")
     await compare_verdicts(gate, pg, f"{w}x{h} 記録から開いた結果", False, "A")
 
     # 家へ持ち帰る
@@ -322,6 +326,8 @@ async def run_viewport(gate, browser, base, w, h):
     await pg.wait_for_selector("#app.result .no-audio")
     await pg.wait_for_timeout(500)
     if await pg.locator("[data-act=play-band], [data-act=play-all]").count(): gate.fail(f"{w}x{h}", "持ち帰った結果に聴くボタンがある")
+    if await pg.locator("#app [data-scrub], #app [data-scrub-bar]").count(): gate.fail(f"{w}x{h}", "持ち帰った結果（録音なし）に時間のバーがある")
+    else: gate.ok(f"{w}x{h} #d= の結果", "録音がないので、時間のバーは出ない")
     await check_state(gate, pg, "11_shared_B", w, h, errors2)
     await compare_verdicts(gate, pg, f"{w}x{h} #d= の結果", False, "B", shared=True)
     await pg.click("[data-act=view]")
@@ -437,6 +443,190 @@ async def run_viewport(gate, browser, base, w, h):
     await ctx.close()
 
 
+# ---- 時間のバー（聴く場所を選ぶ・同じ所をくり返す） ----
+SCRUB_JS = r"""() => { const bar = document.querySelector('#app [data-scrub-bar]'), l = document.querySelector('#app [data-listen]');
+  if (!bar) return null;
+  const ts = [...document.querySelectorAll('#app .scrub-t')].map(t => t.textContent.trim());
+  return { now: +bar.getAttribute('aria-valuenow'), max: +bar.getAttribute('aria-valuemax'), text: bar.getAttribute('aria-valuetext'),
+    kind: bar.classList.contains('k-solo') ? 'solo' : 'band', playing: l ? l.dataset.playing : null, times: ts,
+    loopLine: (document.querySelector('#app [data-loop-line]') || {}).textContent || null,
+    stopBtn: !!document.querySelector('#app [data-act=loop-off]'), selHidden: bar.querySelector('.scrub-sel').hidden,
+    bars: bar.querySelector('.sb-on path').getAttribute('d').split('M').length - 1,
+    label: document.querySelector('#app [data-act=play-band]').textContent.trim() }; }"""
+
+
+async def scrub(pg):
+    return await pg.evaluate(SCRUB_JS)
+
+
+async def bar_box(pg):
+    return await pg.locator("#app [data-scrub-bar]").bounding_box()
+
+
+async def tap_bar(pg, f):
+    bb = await bar_box(pg)
+    await pg.touchscreen.tap(bb["x"] + bb["width"] * f, bb["y"] + bb["height"] / 2)
+
+
+async def drag_bar(pg, f0, f1):
+    bb = await bar_box(pg)
+    y = bb["y"] + bb["height"] / 2
+    await pg.mouse.move(bb["x"] + bb["width"] * f0, y); await pg.mouse.down()
+    await pg.mouse.move(bb["x"] + bb["width"] * f1, y, steps=8)
+    await pg.mouse.up()
+
+
+def parse_loop(text):
+    """「0:05–0:07 をくり返し中」→ (5, 7)"""
+    import re
+    m = re.search(r"(\d+):(\d\d)–(\d+):(\d\d)", text or "")
+    return (int(m[1]) * 60 + int(m[2]), int(m[3]) * 60 + int(m[4])) if m else None
+
+
+async def run_scrub(gate, browser, base, w, h):
+    L = f"{w}x{h} 時間のバー"
+    errors = []
+    ctx, pg = await new_page(browser, w, h, errors)
+    def chk(cond, msg, detail=""):
+        if cond: gate.ok(L, msg)
+        else: gate.fail(L, msg + (f"（{detail}）" if detail else ""))
+    await pg.goto(base + "index.html?mock=1")
+    await pg.wait_for_selector("#app.idle [data-act=rec-solo]")
+    await record(pg, "rec-solo", 0.4); await pg.click("[data-act=stop]")
+    await pg.wait_for_selector("#app.idle [data-act=rec-band]")
+    await record(pg, "rec-band", 0.4); await pg.click("[data-act=stop]")
+    await pg.wait_for_selector("#app.result .band-row")
+    await settle(pg)
+    st = await scrub(pg)
+    chk(st is not None and st["kind"] == "band" and abs(st["max"] - 24) < 0.1 and st["times"] == ["0:00", "0:24"] and st["bars"] == 96 and st["selHidden"] and st["playing"] == "",
+        "結果Bにバーが出る（バンド全体・0:00 と 0:24・棒96本・範囲なし・鳴っていない）", str(st))
+    # 縦に送れる範囲の外（いつも見える所）にある
+    inside = await pg.evaluate("!document.querySelector('#app [data-scrub-bar]').closest('[data-scroll-y]')")
+    chk(inside, "バーは送れる範囲の外にある")
+    await check_state(gate, pg, "16_scrub_B", w, h, errors)
+
+    # 押す（指で）：その場所から鳴る。まだ鳴らし方を使っていないので「選んでいる帯だけ」
+    await tap_bar(pg, 0.5)
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing !== ''")
+    await pg.wait_for_timeout(300)
+    st = await scrub(pg)
+    chk(st["playing"] == "dou" and 11.6 <= st["now"] <= 13.2 and st["label"] == "止める", "押すと、その位置（約0:12）から選んでいる帯（胴）だけ鳴る", str(st))
+    # 2本目の指（isPrimary でない）は無視する
+    n0 = st["now"]
+    await pg.evaluate("""() => { const b = document.querySelector('#app [data-scrub-bar]'), r = b.getBoundingClientRect();
+      for (const t of ['pointerdown', 'pointerup']) b.dispatchEvent(new PointerEvent(t, { bubbles: true, isPrimary: false, pointerId: 77, pointerType: 'touch', clientX: r.left + 4, clientY: r.top + 10 })); }""")
+    await pg.wait_for_timeout(200)
+    st = await scrub(pg)
+    chk(st["now"] > n0 and st["playing"] == "dou", "2本目の指で押しても、位置は動かない", str(st))
+
+    # なぞる：その範囲をくり返す。1行と「くり返しをやめる」が出る
+    await drag_bar(pg, 0.2, 0.3)       # 24秒の 20〜30% ＝ 約4.8〜7.2秒（2.4秒）
+    await pg.wait_for_selector("#app [data-loop-line]")
+    st = await scrub(pg)
+    lp = parse_loop(st["loopLine"])
+    chk(lp is not None and lp[0] in (4, 5) and lp[1] in (7,) and st["stopBtn"] and not st["selHidden"] and "をくり返し中" in st["loopLine"],
+        "なぞると範囲ができ、「0:0x–0:07 をくり返し中」と「くり返しをやめる」が出る", str(st))
+    await pg.wait_for_timeout(3200)    # 範囲（2.4秒）より長く待つ
+    st = await scrub(pg)
+    chk(st["playing"] == "dou" and 4.7 <= st["now"] <= 7.3, "範囲より長く待っても鳴り続け、位置は範囲の中", str(st))
+    await check_state(gate, pg, "17_scrub_loop", w, h, errors)
+
+    # くり返し中に帯を変える：同じ範囲のまま、新しい帯の音に切り替わる
+    await pg.click(".band-row[data-i='3']")
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === 'shin'")
+    await pg.wait_for_timeout(250)
+    st = await scrub(pg)
+    chk(st["playing"] == "shin" and 4.7 <= st["now"] <= 7.3 and st["loopLine"] and st["label"] == "止める", "帯を変えると、鳴っている帯が「芯」になり、位置は範囲の中のまま", str(st))
+    # 行を押したときに送られた分を戻してから確かめる（はみ出しの判定は、送る箱で切れて見えない文字も数えるため）
+    await pg.evaluate("document.querySelector('#app .res-scroll').scrollTop = 0")
+    await check_state(gate, pg, "18_scrub_loop_band_changed", w, h, errors)
+    # 全体を聴いている間に帯を変えると、鳴らしたまま選択だけ変わる
+    await pg.click("[data-act=play-all]")
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === 'all'")
+    await pg.click(".band-row[data-i='2']"); await pg.wait_for_timeout(200)
+    st = await scrub(pg)
+    chk(st["playing"] == "all" and st["label"] == "胴だけ聴く" and 4.7 <= st["now"] <= 7.3, "全体を聴いている間に帯を変えても、全体のまま鳴り続ける", str(st))
+    # 図で見る（結果A）にも、範囲つきのバーが出る
+    await pg.click("[data-act=view]"); await pg.wait_for_selector(".card button"); await settle(pg)
+    st = await scrub(pg)
+    chk(st and st["loopLine"] and st["playing"] == "all", "結果Aにも範囲つきのバーが出て、鳴り続けている", str(st))
+    await check_state(gate, pg, "19_scrub_loop_A", w, h, errors)
+    await pg.click("[data-act=view]"); await settle(pg)
+
+    # くり返しをやめる：範囲が消えて、鳴り続ける
+    await pg.click("[data-act=loop-off]")
+    await pg.wait_for_function("!document.querySelector('#app [data-loop-line]')")
+    await pg.wait_for_timeout(300)
+    st = await scrub(pg)
+    chk(st["playing"] == "all" and st["selHidden"] and not st["stopBtn"], "やめると範囲が消え、鳴り続ける", str(st))
+    # 範囲の外を押すと、範囲を消してそこから
+    await drag_bar(pg, 0.5, 0.65); await pg.wait_for_selector("#app [data-loop-line]")
+    await tap_bar(pg, 0.1); await pg.wait_for_timeout(300)
+    st = await scrub(pg)
+    chk(not st["loopLine"] and st["selHidden"] and 2.2 <= st["now"] <= 3.4 and st["playing"] == "all", "範囲の外を押すと、範囲が消えてそこから鳴る（最後に使った「全体」で）", str(st))
+
+    # タブを変える：止まり、バーがその録音の物になる
+    await pg.click("[data-act=src-solo]")
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === ''")
+    st = await scrub(pg)
+    chk(st["kind"] == "solo" and abs(st["max"] - 12) < 0.1 and st["times"] == ["0:00", "0:12"] and st["now"] == 0, "タブを変えると止まり、バーが単体（0:12）の物に描き替わる", str(st))
+    await check_state(gate, pg, "20_scrub_solo", w, h, errors)
+    # 止めて、もう一度押すと同じ位置から
+    await pg.click("[data-act=play-band]")
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === 'dou'")
+    await pg.wait_for_timeout(1500)
+    await pg.click("[data-act=play-band]")
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === ''")
+    p1 = (await scrub(pg))["now"]
+    await pg.wait_for_timeout(400)
+    p1b = (await scrub(pg))["now"]
+    await pg.click("[data-act=play-band]")
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === 'dou'")
+    await pg.wait_for_timeout(100)
+    p2 = (await scrub(pg))["now"]
+    chk(1.0 <= p1 <= 2.2 and p1b == p1 and p1 - 0.05 <= p2 <= p1 + 0.6, "止めると位置が残り、もう一度押すとそこから鳴る", f"{p1} {p1b} → {p2}")
+    # キーボード：右の矢印で1秒先へ（鳴っていればそこから続ける）
+    await pg.focus("#app [data-scrub-bar]")
+    q0 = (await scrub(pg))["now"]
+    await pg.keyboard.press("ArrowRight"); await pg.wait_for_timeout(60)
+    q1 = (await scrub(pg))["now"]
+    chk(0.8 <= q1 - q0 <= 1.4 and (await scrub(pg))["playing"] == "dou", "右の矢印で1秒先へ移り、鳴り続ける", f"{q0} → {q1}")
+    # 最後まで鳴り終わったら 0 に戻る
+    await tap_bar(pg, 0.97)
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === ''", timeout=5000)
+    await pg.wait_for_timeout(100)
+    st = await scrub(pg)
+    chk(st["now"] == 0, "最後まで鳴り終わると、位置は 0:00 に戻る", str(st))
+
+    # 録り直すと、その録音の位置と範囲が消える
+    await pg.click("[data-act=src-band]")
+    await drag_bar(pg, 0.4, 0.6); await pg.wait_for_selector("#app [data-loop-line]")
+    await pg.click("[data-act=play-band]")      # 止める
+    await pg.wait_for_function("document.querySelector('#app [data-listen]').dataset.playing === ''")
+    await record(pg, "rec-band", 0.4); await pg.click("[data-act=stop]")
+    await pg.wait_for_selector("#app.result .band-row"); await settle(pg)
+    st = await scrub(pg)
+    chk(st["kind"] == "band" and st["now"] == 0 and not st["loopLine"] and st["selHidden"], "録り直すと、位置と範囲が消える", str(st))
+    if errors: gate.fail(L, "コンソール: " + " | ".join(errors[:3]))
+    await ctx.close()
+
+    # 動きを減らす設定でも、再生位置の線は動く
+    errs = []
+    ctx, pg = await new_page(browser, w, h, errs, reduced=True)
+    await pg.goto(base + "index.html?mock=1")
+    await pg.wait_for_selector("#app.idle [data-act=rec-solo]")
+    await record(pg, "rec-solo", 0.3); await pg.click("[data-act=stop]")
+    await record(pg, "rec-band", 0.3); await pg.click("[data-act=stop]")
+    await pg.wait_for_selector("#app.result .band-row")
+    await drag_bar(pg, 0.1, 0.5); await pg.wait_for_selector("#app [data-loop-line]")
+    x0 = await pg.evaluate("document.querySelector('#app .scrub-ph').getBoundingClientRect().left")
+    await pg.wait_for_timeout(600)
+    x1 = await pg.evaluate("document.querySelector('#app .scrub-ph').getBoundingClientRect().left")
+    chk(x1 > x0 + 2, "動きを減らす設定でも、再生位置の線は動く", f"{x0} → {x1}")
+    if errs: gate.fail(L, "動きを減らす設定でコンソール: " + " | ".join(errs[:3]))
+    await ctx.close()
+
+
 # 横に広い画面・低い画面（PC の Chrome、タブレット、スマホの横向き）でも、主な操作が画面の中にあること
 WIDE = [(1920, 900), (1366, 700), (1024, 1366), (800, 360)]
 IN_VIEW = """(sel) => { const e = document.querySelector(sel); if (!e) return 'なし'; const r = e.getBoundingClientRect();
@@ -468,9 +658,16 @@ async def run_wide(gate, browser, base, w, h):
     await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(700)
     await need("[data-act=stop]", "録音中（2回目）：止めるボタン")
     await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.result"); await settle(pg)
+    await need("[data-scrub-bar]", "結果：時間のバー")
     await need("[data-act=play-band]", "結果：聴くボタン")
     await need("[data-act=save]", "結果：記録に残す")
     await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_result.png"))
+    # なぞってくり返しの範囲を作っても、主な操作が画面の中にある
+    await pg.evaluate("document.querySelector('[data-scrub-bar]').scrollIntoView({ block: 'center' })")
+    await drag_bar(pg, 0.2, 0.5); await pg.wait_for_selector("#app [data-loop-line]")
+    await need("[data-act=loop-off]", "結果：くり返しをやめる")
+    await need("[data-act=play-band]", "結果（範囲あり）：聴くボタン")
+    await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_result_loop.png"))
     if errors: gate.fail(f"{w}x{h}", "コンソールにエラー: " + " | ".join(errors[:3]))
     await ctx.close()
 
@@ -498,6 +695,10 @@ async def main():
                     await run_viewport(gate, browser, base, w, h)
                 except Exception as e:
                     gate.fail(f"{w}x{h}", f"操作の途中で止まった: {type(e).__name__}: {str(e).splitlines()[0]}")
+                try:
+                    await run_scrub(gate, browser, base, w, h)
+                except Exception as e:
+                    gate.fail(f"{w}x{h} 時間のバー", f"操作の途中で止まった: {type(e).__name__}: {str(e).splitlines()[0]}")
             for w, h in WIDE:
                 try:
                     await run_wide(gate, browser, base, w, h)

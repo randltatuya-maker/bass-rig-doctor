@@ -10,6 +10,7 @@ const CLIP_WIN = 0.5;             // 'clipping' を見る長さ（秒）
 const CLIP_LEVEL = 0.985;         // analysis.js と同じ値
 const PLAY_PEAK = 0.89;           // 帯だけ聴くときに補ったあとのピークの上限（約 -1dBFS）
 const PLAY_MAX_GAIN_DB = 30;      // 補う量の上限（雑音を持ち上げすぎない）
+const LOOP_MIN = 0.5;             // くり返しの範囲の最小（秒）。これより短い範囲はくり返さない
 // 8次バターワース（2次を4段）の各段の Q。θ = π(2k-1)/16 のとき Q = 1/(2cosθ)
 const BUTTER8_Q = [0.5098, 0.6013, 0.9000, 2.5629];
 
@@ -297,11 +298,29 @@ export function createEngine() {
     return { buffer: out, gain: g, peak };
   }
 
+  // 再生の位置と範囲：offset（秒）から鳴らす。loop = { start, end }（秒）があれば、その範囲をくり返す。
+  // 範囲が LOOP_MIN 秒より短いときは、くり返しなしとして扱う。offset が範囲の外なら start から
+  function playSpan(take, opts) {
+    const dur = take.pcm.length / take.sampleRate;
+    let offset = Number(opts && opts.offset);
+    if (!Number.isFinite(offset)) offset = 0;
+    offset = Math.max(0, Math.min(dur, offset));
+    let loop = null;
+    const l = opts && opts.loop;
+    if (l && Number.isFinite(+l.start) && Number.isFinite(+l.end)) {
+      const s0 = Math.max(0, Math.min(dur, Math.min(+l.start, +l.end))), e0 = Math.max(0, Math.min(dur, Math.max(+l.start, +l.end)));
+      if (e0 - s0 >= LOOP_MIN) loop = { start: s0, end: e0 };
+    }
+    if (loop && (offset < loop.start || offset >= loop.end)) offset = loop.start;
+    return { dur, offset, loop };
+  }
+
   async function play(take, opts) {
     const bandId = (opts && opts.bandId) || null;
     if (!take || !take.pcm || !take.pcm.length || !take.sampleRate) throw err('notake', '聴く録音がありません');
     const band = bandId ? BANDS.find((b) => b.id === bandId) : null;
     if (bandId && !band) throw err('badband', '帯の指定が正しくありません: ' + bandId);
+    const span = playSpan(take, opts);
     stopSilently();
     const my = ++playToken;
     ensureCtx();          // 記録から開いたときは、ここで初めて作る（操作の直後）
@@ -319,9 +338,10 @@ export function createEngine() {
     if (my !== playToken || !ctx) return;    // 待っている間に止められた・別の再生が始まった
     const src = ctx.createBufferSource();
     src.buffer = buffer;
+    if (span.loop) { src.loop = true; src.loopStart = span.loop.start; src.loopEnd = span.loop.end; }
     const gain = ctx.createGain(); gain.gain.value = gainVal;
     src.connect(gain); gain.connect(ctx.destination);
-    const p = { src, gain, kind: take.kind || null, bandId };
+    const p = { src, gain, kind: take.kind || null, bandId, dur: span.dur, offset: span.offset, loop: span.loop, t0: 0, ctx };
     src.onended = () => {
       if (player !== p) return;
       player = null;
@@ -329,9 +349,19 @@ export function createEngine() {
       emit('play', { playing: false, kind: null, bandId: null });
     };
     player = p;
-    lastPlay = { kind: p.kind, bandId, gain: gainVal, peak: peakIn * gainVal };
-    src.start();
-    emit('play', { playing: true, kind: p.kind, bandId });
+    lastPlay = { kind: p.kind, bandId, gain: gainVal, peak: peakIn * gainVal, offset: span.offset, loop: span.loop };
+    p.t0 = ctx.currentTime;
+    src.start(0, span.offset);
+    emit('play', { playing: true, kind: p.kind, bandId, duration: span.dur, offset: span.offset, loop: span.loop ? { ...span.loop } : null });
+  }
+
+  // いま鳴っている位置（秒）。くり返しの折り返しも含める。鳴っていなければ null
+  function position() {
+    const p = player;
+    if (!p || !p.ctx || p.ctx.state === 'closed') return null;
+    let t = p.offset + Math.max(0, p.ctx.currentTime - p.t0);
+    if (p.loop && t >= p.loop.end) { const L = p.loop.end - p.loop.start; t = p.loop.start + ((t - p.loop.start) % L); }
+    return Math.max(0, Math.min(p.dur, t));
   }
 
   function stopSilently() {
@@ -349,7 +379,7 @@ export function createEngine() {
   }
 
   // MAX_TAKE_SEC は API.md の約束どおり 120。確認用に書き換えられるよう、録音中はこの値を読む
-  const api = { open, close, on, resume, isRunning, startTake, elapsed, stopTake, play, stop, MAX_TAKE_SEC,
+  const api = { open, close, on, resume, isRunning, startTake, elapsed, stopTake, play, position, stop, MAX_TAKE_SEC,
     get _lastPlay() { return lastPlay; } };
   return api;
 }
