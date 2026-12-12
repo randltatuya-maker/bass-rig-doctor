@@ -1,0 +1,376 @@
+"""通しの確認（本物の録音部品 × 本物の画面 × にせのマイク入力）と、オフラインの確認。
+にせの入力 tests/e2e-input-48k.wav は、前半14秒がベース単体、後半16秒がバンド全体。
+画面に出た判定を、同じ wav の同じ区間を analysis.js（node）にかけた結果と比べる。"""
+import asyncio, json, os, shutil, socket, struct, subprocess, sys, tempfile, time, wave
+from playwright.async_api import async_playwright
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+WAV = os.path.join(ROOT, "tests", "e2e-input-48k.wav")
+fails = []
+AUD = "(() => { const P = AudioBufferSourceNode.prototype, st = P.start; window.__audio = { active: 0 }; P.start = function (...a) { if (this.context instanceof AudioContext) { window.__audio.active++; this.addEventListener('ended', () => { window.__audio.active--; }); } return st.apply(this, a); }; })();"     # いま鳴っている音の数を、試験から数えられるようにする
+INIT = '(() => { const md = navigator.mediaDevices; if (!md) return; const g = md.getUserMedia.bind(md); md.getUserMedia = async (c) => { const s = await g(c); window.__testStream = s; return s; }; })();'
+def ok(m): print("  ok  ", m)
+def ng(m): print("  NG  ", m); fails.append(m)
+
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+def expected():
+    js = r'''
+import fs from "node:fs"; import {analyzeTake, compareTakes, VERDICT_KANJI, VERDICT_WORD} from "./js/analysis.js";
+const b=fs.readFileSync("tests/e2e-input-48k.wav"); const pcm=new Int16Array(b.buffer, b.byteOffset+44, (b.length-44)/2);
+const f=Float32Array.from(pcm, v=>v/32767), sr=48000;
+const c=compareTakes(analyzeTake(f.subarray(sr*1.5, sr*8.5), sr), analyzeTake(f.subarray(sr*17, sr*26), sr));
+console.log(JSON.stringify({kanji:c.bands.map(x=>VERDICT_KANJI[x.verdict]).join(""), words:c.bands.map(x=>VERDICT_WORD[x.verdict]), gaps:c.bands.map(x=>x.gapDb)}));'''
+    out = subprocess.run(["node", "--input-type=module", "-e", js], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+async def main():
+    exp = expected()
+    print("node で計算した判定:", exp["kanji"], [round(g, 1) for g in exp["gaps"]])
+    port = free_port()
+    srv = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://localhost:{port}/"
+    await asyncio.sleep(0.8)
+    try:
+        async with async_playwright() as p:
+            b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={WAV}"])
+            ctx = await b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, permissions=["microphone"])
+            await ctx.add_init_script(INIT)       # 開いたマイクを試験から見られるようにする
+            await ctx.add_init_script(AUD)
+            pg = await ctx.new_page(); errors = []
+            pg.on("console", lambda m: m.type == "error" and errors.append(m.text))
+            pg.on("pageerror", lambda e: errors.append("uncaught: " + str(e)))
+            print("== 通しの確認（本物の録音部品）")
+            await pg.goto(base + "index.html")
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            t0 = time.time()
+            if await pg.locator("#app").get_by_text("見本の音").count(): ng("本物のマイク（にせの入力）のはずが、見本の音で動いている")
+            else: ok("本物の録音部品で動いている（「見本の音」の表示なし）")
+            # Chrome の標準の決まり（自動再生を許す起動オプションなし）：画面にふれる前は音の処理が止まっていてよいが、
+            # そのことが画面に出ていて、ふれたら動き、録るボタンが1回で効くこと
+            await pg.wait_for_function("document.querySelector('.live .mic') && document.querySelector('.live .mic').textContent.includes('内蔵')", timeout=8000)
+            waiting = await pg.evaluate("!document.querySelector('[data-live-wait]').hidden")
+            print("       ふれる前の音の処理:", "止まっている（案内が出ている）" if waiting else "動いている")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_wait.png"))
+            await pg.locator("h1.lead").tap()
+            try:
+                await pg.wait_for_function("document.querySelector('[data-live-wait]').hidden && document.querySelector('[data-live-path]') && document.querySelector('[data-live-path]').getAttribute('d').length > 100", timeout=5000)
+                ok("画面にふれると案内が消え、いまの音の図が出る")
+            except Exception:
+                ng("画面にふれても、いまの音の図が出ない")
+            await pg.wait_for_timeout(max(0, int((t0 + 1.5 - time.time()) * 1000)))
+            await pg.click("[data-act=rec-solo]"); await pg.wait_for_selector("#app.rec")
+            await pg.wait_for_timeout(3000); await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_rec.png"))
+            await pg.wait_for_timeout(max(0, int((t0 + 8.5 - time.time()) * 1000)))
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle [data-act=rec-band]", timeout=15000)
+            ok("単体を録って、置く前（1が済み）に戻った")
+            await pg.wait_for_timeout(max(0, int((t0 + 17 - time.time()) * 1000)))
+            await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec")
+            await pg.wait_for_timeout(max(0, int((t0 + 26 - time.time()) * 1000)))
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector(".band-row", timeout=20000)
+            await pg.wait_for_timeout(800)
+            words = [s.strip() for s in await pg.locator(".band-row .vw").all_text_contents()]
+            if words == exp["words"]: ok(f"結果B：画面の判定が node の計算と同じ（{exp['kanji']}）")
+            else: ng(f"結果B：画面 {words} ≠ 計算 {exp['words']}")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_resultB.png"))
+            await pg.click("[data-act=view]"); await pg.wait_for_timeout(600)
+            cards = "".join(s.strip() for s in await pg.locator(".card button > span").all_text_contents())
+            if cards == exp["kanji"]: ok(f"結果A：札の漢字が同じ（{cards}）")
+            else: ng(f"結果A：札 {cards} ≠ 計算 {exp['kanji']}")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_resultA.png"))
+            await pg.click("[data-act=play-band]"); await pg.wait_for_timeout(700)
+            await pg.click("[data-act=play-band]"); await pg.wait_for_timeout(200)
+            await pg.click("[data-act=play-all]"); await pg.wait_for_timeout(500); await pg.click("[data-act=play-all]")
+            ok("帯だけ聴く・全体を聴くを押せた")
+            await pg.click("[data-act=view]")
+            # 「◯◯だけ聴く」を押した直後（音を作っている間）に別の帯を選んだら、前の帯の音は鳴らさない
+            await pg.wait_for_timeout(1700)
+            await pg.click("[data-act=play-band]")
+            await pg.click(".band-row[data-i='0']")
+            await pg.wait_for_timeout(1800)
+            lab = (await pg.locator("[data-act=play-band]").text_content() or "").strip()
+            nprog = await pg.locator("[data-listen] .prog").count()
+            if lab == "土台だけ聴く" and nprog == 0: ok("聴くの準備中に帯を変えると、前の帯の音は鳴らない（表示と音が食い違わない）")
+            else: ng(f"聴くの準備中に帯を変えたあとの表示がおかしい（{lab!r}、進み具合の線 {nprog}）")
+            # 保存していない結果を見ている間に、同じタブで持ち帰りのリンクを開いて戻っても、結果と録りかけが残る
+            await pg.click("[data-act=share]"); await pg.wait_for_selector("[data-link]")
+            link = await pg.get_attribute("[data-link]", "data-link")
+            await pg.click("[data-act=back]"); await pg.wait_for_selector(".band-row")
+            # 聴いている途中でリンクを開いたら、前の録音は止まる
+            await pg.click("[data-act=play-all]"); await pg.wait_for_timeout(500)
+            a1 = await pg.evaluate("window.__audio.active")
+            await pg.evaluate("(h) => { location.hash = h; }", link[link.index("#"):])
+            await pg.wait_for_selector(".no-audio", timeout=10000)
+            await pg.wait_for_timeout(400)
+            a2 = await pg.evaluate("window.__audio.active")
+            if a1 == 1 and a2 == 0: ok("聴いている途中で持ち帰りのリンクを開くと、鳴っていた音は止まる")
+            else: ng(f"リンクを開いても音が止まらない（開く前 {a1}、開いた後 {a2}）")
+            lab = (await pg.locator("[data-act=new]").text_content() or "").strip()
+            if lab == "録った結果に戻る": ok("保存していない結果があるときは、リンクの画面のボタンが「録った結果に戻る」になる")
+            else: ng(f"リンクの画面のボタンが「{lab}」")
+            await pg.click("[data-act=new]"); await pg.wait_for_selector("[data-act=play-band]", timeout=8000)
+            await pg.wait_for_timeout(400)
+            if await pg.evaluate("location.hash") == "": ok("リンクを閉じたら、アドレスからリンクが外れる")
+            else: ng("リンクを閉じても、アドレスにリンクが残っている")
+            await pg.evaluate("(h) => { location.hash = h; }", link[link.index("#"):])      # もう一度同じリンクを開ける
+            await pg.wait_for_selector(".no-audio", timeout=10000)
+            await pg.go_back()
+            try:
+                await pg.wait_for_selector("[data-act=play-band]", timeout=8000)
+                st = (await pg.locator("#app .status").first.text_content()) if await pg.locator("#app .status").count() else ""
+                wordsS = [x.strip() for x in await pg.locator(".band-row .vw").all_text_contents()]
+                if wordsS == exp["words"] and "録った結果に戻りました" in (st or ""): ok("持ち帰りのリンクを開いて戻ると、保存していない結果に戻る")
+                else: ng(f"リンクから戻ったあとの画面がおかしい（{wordsS} / {st!r}）")
+            except Exception:
+                ng("持ち帰りのリンクを開いて戻ると、保存していない結果が消える")
+            # 結果の画面ではマイクを閉じている
+            st_ = await pg.evaluate("window.__testStream ? window.__testStream.getAudioTracks()[0].readyState : 'none'")
+            if st_ == "ended": ok("結果の画面ではマイクを閉じている")
+            else: ng(f"結果の画面でマイクが開いたまま（{st_}）")
+            # 保存する前に読み込み直しても、結果が戻る
+            await pg.reload()
+            await pg.wait_for_selector(".band-row", timeout=20000)
+            words2 = [x.strip() for x in await pg.locator(".band-row .vw").all_text_contents()]
+            st = (await pg.locator("#app .status").first.text_content()) if await pg.locator("#app .status").count() else ""
+            if words2 == exp["words"] and "戻しました" in (st or ""): ok("保存する前に読み込み直しても、同じ結果が戻る")
+            else: ng(f"読み込み直しで結果が戻らない（{words2} / {st!r}）")
+            if await pg.locator("[data-act=play-band]").count(): ok("戻した結果でも、聴くボタンがある（録音も戻っている）")
+            else: ng("戻した結果に聴くボタンがない")
+            # 単体だけ録り直して読み込み直しても、バンドの録音が消えない
+            await pg.locator("h1.lead").tap(); await pg.wait_for_timeout(300)
+            await pg.click("[data-act=rec-solo]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(3500)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector(".band-row", timeout=20000)
+            await pg.wait_for_timeout(1800); await pg.reload()
+            try:
+                await pg.wait_for_selector(".band-row", timeout=20000)
+                ok("単体だけ録り直して読み込み直しても、結果（単体とバンド）が戻る")
+            except Exception:
+                ng("単体だけ録り直して読み込み直すと、バンドの録音が消える")
+            await pg.wait_for_timeout(1800)
+            exp = dict(exp); exp["words"] = [x.strip() for x in await pg.locator(".band-row .vw").all_text_contents()]     # ここからは、録り直したあとの結果が基準
+            await pg.locator("h1.lead").tap(); await pg.wait_for_timeout(300)
+            # 結果から録り直して短すぎたとき：前の結果のまま、理由が出る
+            await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(600)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.result", timeout=15000)
+            st = (await pg.locator("#app .status").first.text_content()) if await pg.locator("#app .status").count() else ""
+            words3 = [x.strip() for x in await pg.locator(".band-row .vw").all_text_contents()]
+            if "短かった" in (st or "") and words3 == exp["words"]: ok("録り直しが短すぎたときは、前の結果のまま理由が出る")
+            else: ng(f"録り直しが短すぎたときの動きがおかしい（{st!r} / {words3}）")
+            # 記録に残す（メモ before）→ バンドを録り直す → 新しい記録として扱われ、前の記録は残る
+            await pg.click("[data-act=save]"); await pg.fill("#f-memo", "before"); await pg.click("[data-act=save-do]"); await pg.wait_for_selector("#app.result")
+            await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(4500)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.result", timeout=20000)
+            label = (await pg.locator("[data-act=save]").text_content() or "").strip()
+            if label == "記録に残す": ok("録り直した結果は、まだ残していない新しい結果として出る")
+            else: ng(f"録り直した結果の保存ボタンが「{label}」")
+            await pg.wait_for_timeout(600); await pg.reload()
+            try:
+                await pg.wait_for_selector(".band-row", timeout=20000)
+                ok("記録に残したあとで録り直しても、読み込み直しで結果が戻る")
+            except Exception:
+                ng("記録に残したあとで録り直すと、読み込み直しで消える")
+            await pg.locator("h1.lead").tap()        # ふれてから戻る（ふれる前の戻るは、ブラウザーがアプリの外へ出すことがある）
+            await pg.wait_for_timeout(300)
+            await pg.click("[data-act=save]")
+            memo = await pg.input_value("#f-memo")
+            await pg.fill("#f-memo", "after"); await pg.click("[data-act=save-do]"); await pg.wait_for_selector("#app.result")
+            await pg.click(".status-row [data-act=list]"); await pg.wait_for_selector(".item")
+            texts = " / ".join(await pg.locator(".item .item-main").all_text_contents())
+            if await pg.locator(".item").count() == 2 and "before" in texts and "after" in texts and memo == "": ok("前の記録（before）と新しい記録（after）の2件が残る")
+            else: ng(f"記録が上書きされた、またはメモが引き継がれた（{texts!r} / memo={memo!r}）")
+            # 戻る：一覧 → 結果 → （残してあるので注意なし）最初へ。アプリの外へは出ない
+            await pg.go_back(); await pg.wait_for_timeout(400)
+            if not await pg.locator("#app.result").count(): ng("一覧で戻るを押しても結果に戻らない")
+            await pg.go_back(); await pg.wait_for_timeout(600)
+            if await pg.locator("#app.idle [data-act=rec-solo]").count() and "index.html" in pg.url: ok("戻るで、一覧 → 結果 → 最初の画面と戻る（アプリの中）")
+            else: ng(f"戻るの動きがおかしい（{pg.url}）")
+            await pg.wait_for_timeout(500); await pg.reload()
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            ok("記録に残して閉じたあとは、読み込み直すと最初の画面から始まる")
+            # 単体だけ録って読み込み直す → 単体が残っている
+            await pg.click("[data-act=rec-solo]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(3000)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle [data-act=rec-band]", timeout=15000)
+            await pg.wait_for_timeout(500); await pg.reload()
+            try:
+                await pg.wait_for_selector("#app.idle [data-act=rec-band]", timeout=15000)
+                ok("単体だけ録って読み込み直しても、単体が残っている")
+            except Exception:
+                ng("単体だけ録って読み込み直すと、単体が消える")
+            # 短すぎる録音は使わない
+            await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(700)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle", timeout=15000)
+            note = (await pg.locator("#app .note").first.text_content()) if await pg.locator("#app .note").count() else ""
+            if "短かった" in (note or "") and not await pg.locator(".band-row").count(): ok("短すぎる録音は使わず、録り直しを促す")
+            else: ng(f"短すぎる録音で判定が出た、または説明がない（{note!r}）")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_short.png"))
+            if errors: ng("コンソールにエラー: " + " | ".join(errors[:5]))
+            else: ok("コンソールにエラーなし")
+            await ctx.close()
+
+            print("== オフラインの確認")
+            ctx = await b.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, permissions=["microphone"])
+            pg = await ctx.new_page(); errors = []
+            pg.on("pageerror", lambda e: errors.append("uncaught: " + str(e)))
+            await pg.goto(base + "index.html")
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            ready = await pg.evaluate("""async () => { if (!('serviceWorker' in navigator)) return 'none'; const r = await Promise.race([navigator.serviceWorker.ready, new Promise(r => setTimeout(() => r(null), 10000))]); return r && r.active ? 'active' : 'no'; }""")
+            if ready != "active": ng(f"オフライン用の仕組みが動いていない（{ready}）")
+            else: ok("アプリのファイルを端末に取っておく仕組みが動いた")
+            await pg.wait_for_timeout(1500)
+            await ctx.set_offline(True)
+            await pg.reload()
+            try:
+                await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+                fonts = await pg.evaluate("document.fonts.ready.then(() => [...document.fonts].filter(f => f.status === 'loaded').length)")
+                ok(f"通信を切って読み込み直しても開いた（読めた書体 {fonts}）")
+                if fonts < 2: ng("オフラインで書体が読めていない")
+            except Exception as e:
+                ng("通信を切ると開かない: " + str(e)[:200])
+            await pg.click("[data-act=rec-solo]")
+            try:
+                await pg.wait_for_selector("#app.rec", timeout=8000); ok("オフラインのまま録音を始められた")
+                await pg.wait_for_timeout(2800)
+                tm = (await pg.locator("[data-time]").text_content() or "").strip()
+                # ほかの所にふれず、最初の操作が録るボタンでも、音が届いて秒数が進むこと（Chrome の標準の決まりで）
+                if tm in ("0:02", "0:03"): ok(f"最初の操作が録るボタンでも、録音が進む（{tm}）")
+                else: ng(f"録るボタンを押しても秒数が進まない（{tm}）")
+                await pg.click("[data-act=stop]")
+            except Exception as e:
+                ng("オフラインで録音を始められない: " + str(e)[:200])
+            if errors: ng("オフラインでエラー: " + " | ".join(errors[:5]))
+            await ctx.close(); await b.close()
+
+            print("== 無音の録音")
+            sil = os.path.join(tempfile.mkdtemp(prefix="brd-"), "silent.wav")
+            with wave.open(sil, "wb") as wv:
+                import random
+                rnd = random.Random(3)      # 内蔵マイクの雑音のような、小さな雑音だけ（約 -70dBFS）。まったくの 0 ではない
+                wv.setnchannels(1); wv.setsampwidth(2); wv.setframerate(48000)
+                wv.writeframes(b"".join(struct.pack("<h", int(rnd.gauss(0, 10))) for _ in range(48000 * 10)))
+            b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={sil}"])
+            ctx = await b.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, permissions=["microphone"])
+            await ctx.add_init_script(INIT)       # マイクが途中で止まる場面を作るため
+            pg = await ctx.new_page(); errors = []
+            pg.on("pageerror", lambda e: errors.append("uncaught: " + str(e)))
+            await pg.goto(base + "index.html")
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            await pg.click("[data-act=rec-solo]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(1500)
+            await pg.evaluate("window.__testStream.getAudioTracks()[0].dispatchEvent(new Event('ended'))")
+            try:
+                await pg.wait_for_selector("#app.idle", timeout=8000)
+                note = (await pg.locator("#app .note").first.text_content()) if await pg.locator("#app .note").count() else ""
+                if "マイクが止まりました" in (note or ""): ok("録音中にマイクが止まると、録音をやめて知らせる")
+                else: ng(f"マイクが止まったのに説明がない（{note!r}）")
+                await pg.wait_for_function("document.querySelector('.live .mic') && document.querySelector('.live .mic').textContent.includes('内蔵')", timeout=8000)
+                ok("そのあと、マイクを開き直している")
+            except Exception as e:
+                ng("録音中にマイクが止まっても、録音中の画面のまま: " + str(e)[:120])
+            await pg.click("[data-act=rec-solo]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(4000)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle", timeout=15000)
+            note = (await pg.locator("#app .note").first.text_content()) if await pg.locator("#app .note").count() else ""
+            if "音が入っていませんでした" in (note or "") and await pg.locator("[data-act=rec-solo]").count() and not await pg.locator("[data-act=rec-band]").count() and not await pg.locator("[data-act=use-held]").count():
+                ok("演奏が入っていない録音（小さな雑音だけ）は使わず、「音が入っていませんでした」と出る")
+            else: ng(f"無音の録音が受け取られた、または説明がない（{note!r}）")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_silent.png"))
+            if errors: ng("無音の確認でエラー: " + " | ".join(errors[:5]))
+            await ctx.close(); await b.close()
+
+            print("== とても小さい音（境目より小さいが、演奏は入っている）")
+            qw = os.path.join(os.path.dirname(sil), "quiet.wav")
+            with wave.open(WAV, "rb") as src:
+                raw = src.readframes(src.getnframes())
+            vals = struct.unpack("<%dh" % (len(raw) // 2), raw)
+            with wave.open(qw, "wb") as wv:      # 通しの確認と同じ音を、約 33dB 小さくしたもの
+                wv.setnchannels(1); wv.setsampwidth(2); wv.setframerate(48000)
+                wv.writeframes(struct.pack("<%dh" % len(vals), *[int(round(v * 0.0224)) for v in vals]))
+            b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={qw}"])
+            ctx = await b.new_context(viewport={"width": 360, "height": 740}, is_mobile=True, has_touch=True, permissions=["microphone"])
+            pg = await ctx.new_page(); errors = []
+            pg.on("pageerror", lambda e: errors.append("uncaught: " + str(e)))
+            await pg.goto(base + "index.html")
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            await pg.click("[data-act=rec-solo]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(4500)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle", timeout=15000)
+            await pg.wait_for_timeout(700)
+            note = (await pg.locator("#app .note").first.text_content()) if await pg.locator("#app .note").count() else ""
+            if "分かりませんでした" in (note or "") and await pg.locator("[data-act=use-held]").count() == 1 and not await pg.locator("[data-act=rec-band]").count():
+                ok("とても小さい音は、そのままでは使わず、理由と「このまま使う」が出る")
+            else: ng(f"とても小さい音のときの画面がおかしい（{note!r}）")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_quiet.png"))
+            over = await pg.evaluate("document.documentElement.scrollHeight > innerHeight + 1 || document.documentElement.scrollWidth > innerWidth + 1")
+            if over: ng("「このまま使う」が出たとき、画面からはみ出す")
+            await pg.click("[data-act=use-held]"); await pg.wait_for_selector("#app.idle [data-act=rec-band]", timeout=8000)
+            await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(5500)
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle [data-act=use-held]", timeout=15000)
+            await pg.click("[data-act=use-held]"); await pg.wait_for_selector(".band-row", timeout=15000)
+            await pg.wait_for_timeout(1800)
+            notes = await pg.eval_on_selector_all(".note[data-note]", "els => els.map(e => e.dataset.note)")
+            lead = (await pg.locator("h1.lead").text_content() or "").strip()
+            if notes[:2] == ["solo_quiet", "band_quiet"] and "判定は不確か" in lead: ok("このまま使った結果は、見出しで言い切らず、「判定は不確か」の注意が付く")
+            else: ng(f"このまま使った結果の表示がおかしい（{notes} / {lead!r}）")
+            await pg.reload()
+            try:
+                await pg.wait_for_selector(".band-row", timeout=20000)
+                notes2 = await pg.eval_on_selector_all(".note[data-note]", "els => els.map(e => e.dataset.note)")
+                if notes2[:2] == ["solo_quiet", "band_quiet"]: ok("このまま使った録音は、読み込み直しても残り、注意も付いたまま")
+                else: ng(f"読み込み直したあとの注意がおかしい（{notes2}）")
+            except Exception:
+                ng("このまま使った録音が、読み込み直しで消える")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_quiet_result.png"))
+            if errors: ng("小さい音の確認でエラー: " + " | ".join(errors[:5]))
+            await ctx.close(); await b.close()
+    finally:
+        srv.terminate()
+
+    print("== 新しい版への入れ替わり（サブフォルダに置いた写しで）")
+    site = tempfile.mkdtemp(prefix="brd-site-"); sub = os.path.join(site, "bass-rig-doctor")
+    shutil.copytree(ROOT, sub, ignore=shutil.ignore_patterns("node_modules", "ref", "tests", "tools", "src", "*.md", "check.sh", "package*.json", ".git"))
+    mk = [sys.executable, os.path.join(ROOT, "tools", "make_sw.py"), sub]
+    subprocess.run(mk, check=True, stdout=subprocess.DEVNULL)
+    port2 = free_port()
+    srv2 = subprocess.Popen([sys.executable, "-m", "http.server", str(port2), "--bind", "127.0.0.1"], cwd=site, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    await asyncio.sleep(0.8)
+    try:
+        async with async_playwright() as p:
+            b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"])
+            ctx = await b.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, permissions=["microphone"])
+            pg = await ctx.new_page(); outside = []
+            pg.on("request", lambda r: (not r.url.startswith(f"http://localhost:{port2}/bass-rig-doctor/")) and outside.append(r.url))
+            url = f"http://localhost:{port2}/bass-rig-doctor/"
+            await pg.goto(url)
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            scope = await pg.evaluate("navigator.serviceWorker.ready.then(r => r.scope)")
+            if scope.endswith("/bass-rig-doctor/"): ok("サブフォルダに置いても動く（取っておく範囲はそのフォルダの中だけ）")
+            else: ng(f"取っておく範囲がおかしい: {scope}")
+            await pg.wait_for_timeout(1000); await pg.reload()
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            # 中身を変えて、新しい版を作る
+            with open(os.path.join(sub, "css", "app.css"), "a") as f: f.write("\n:root { --e2e-mark: 1; }\n")
+            subprocess.run(mk, check=True, stdout=subprocess.DEVNULL)
+            await pg.reload()      # 開き直すと、裏で新しい版を取りに行く
+            try:
+                await pg.wait_for_function("getComputedStyle(document.documentElement).getPropertyValue('--e2e-mark').trim() === '1'", timeout=20000)
+                await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+                ok("新しい版を置くと、開き直したときに自動で入れ替わる")
+            except Exception:
+                ng("新しい版に入れ替わらない")
+            await pg.wait_for_timeout(1500)
+            n = await pg.evaluate("caches.keys().then(ks => ks.filter(k => k.startsWith('brd-kyakuseki-')).length)")
+            if n == 1: ok("古い版の控えは消えている")
+            else: ng(f"控えが {n} つ残っている")
+            await ctx.set_offline(True); await pg.reload()
+            try:
+                await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+                v = await pg.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--e2e-mark').trim()")
+                if v == "1": ok("入れ替えたあと、通信なしでも新しい版が開く")
+                else: ng("通信なしで開いたが、古い版だった")
+            except Exception:
+                ng("入れ替えたあと、通信なしで開かない")
+            if outside: ng("アプリのフォルダの外への通信がある: " + " | ".join(outside[:3]))
+            else: ok("アプリのフォルダの外への通信は0件")
+            await ctx.close(); await b.close()
+    finally:
+        srv2.terminate(); shutil.rmtree(site, ignore_errors=True)
+    print("E2E GATE: PASS" if not fails else f"E2E GATE: FAIL ({len(fails)})")
+    sys.exit(0 if not fails else 1)
+asyncio.run(main())

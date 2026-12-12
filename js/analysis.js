@@ -1,0 +1,195 @@
+// analysis.js：純粋な計算だけ（DOM も Web Audio も使わない。node でも動く）
+// 約束は API.md を参照。区切り・名前・しきい値は「仮」。変えるときはここだけを直す。
+
+export const F_MIN = 25, F_MAX = 5000, N_POINTS = 140;
+
+export const BANDS = [
+  { id: 'dodai', name: '土台', lo: 40, hi: 80 },
+  { id: 'futosa', name: '太さ', lo: 80, hi: 160 },
+  { id: 'dou', name: '胴', lo: 160, hi: 320 },
+  { id: 'shin', name: '芯', lo: 320, hi: 800 },
+  { id: 'attack', name: 'アタック', lo: 800, hi: 2500 },
+];
+
+export const THRESH = { front: 3, mixed: 10 };
+export const VERDICT_KANJI = { front: '前', mixed: '混', buried: '埋' };
+export const VERDICT_WORD = { front: '前に出ている', mixed: '混ざっている', buried: '埋もれている' };
+
+const CLIP_LEVEL = 0.985;
+const GATE_DB = 20;        // 大きい枠からこの範囲の枠だけを平均に使う
+const EPS = 1e-20;
+
+export function pointFreq(i) {
+  return F_MIN * Math.pow(F_MAX / F_MIN, i / (N_POINTS - 1));
+}
+
+export function fftSizeFor(sampleRate) {
+  let n = 1024;
+  while (n < sampleRate / 6) n <<= 1;   // 48k・44.1k とも 8192（約5.4〜5.9Hz刻み）
+  return n;
+}
+
+const db = (p) => 10 * Math.log10(Math.max(p, EPS));
+
+// その場の基数2 FFT（re, im は Float64Array、長さは2のべき）
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { const tr = re[i]; re[i] = re[j]; re[j] = tr; const ti = im[i]; im[i] = im[j]; im[j] = ti; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < half; k++) {
+        const a = i + k, b = a + half;
+        const xr = re[b] * cr - im[b] * ci, xi = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+        const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+}
+
+let _win = null, _winN = 0, _winPow = 0;
+function hann(n) {
+  if (_winN !== n) {
+    _win = new Float64Array(n); _winPow = 0;
+    for (let i = 0; i < n; i++) { _win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / n); _winPow += _win[i] * _win[i]; }
+    _winN = n;
+  }
+  return _win;
+}
+
+// 1枠ぶんの片側パワースペクトル（合計がその枠の平均二乗にほぼ等しくなる尺度）
+export function framePower(pcm, start, n, out) {
+  const w = hann(n), re = new Float64Array(n), im = new Float64Array(n);
+  for (let i = 0; i < n; i++) { const x = start + i < pcm.length ? pcm[start + i] : 0; re[i] = x * w[i]; }
+  fft(re, im);
+  const half = n >> 1, scale = 1 / (n * _winPow);
+  const p = out || new Float64Array(half + 1);
+  for (let k = 0; k <= half; k++) {
+    const v = (re[k] * re[k] + im[k] * im[k]) * scale;
+    p[k] = (k === 0 || k === half) ? v : 2 * v;
+  }
+  return p;
+}
+
+function bandPower(p, sampleRate, n, lo, hi) {
+  const df = sampleRate / n;
+  let s = 0;
+  for (let k = Math.max(1, Math.ceil(lo / df)); k < p.length && k * df < hi; k++) s += p[k];
+  return s;
+}
+
+// 平均パワースペクトル → 図の点（対数の等間隔）へ
+export function toPoints(p, sampleRate, n) {
+  const df = sampleRate / n, out = new Float32Array(N_POINTS);
+  const r = Math.sqrt(Math.pow(F_MAX / F_MIN, 1 / (N_POINTS - 1)));
+  for (let i = 0; i < N_POINTS; i++) {
+    const f = pointFreq(i), k0 = Math.ceil((f / r) / df), k1 = Math.floor((f * r) / df);
+    let v;
+    if (k1 >= k0) { let s = 0; for (let k = k0; k <= k1; k++) s += p[Math.min(k, p.length - 1)]; v = s / (k1 - k0 + 1); }
+    else {  // 低い所は点の方が細かいので、隣の2つの間を直線でつなぐ
+      const x = f / df, ka = Math.min(Math.floor(x), p.length - 2), t = x - ka;
+      v = p[ka] * (1 - t) + p[ka + 1] * t;
+    }
+    out[i] = db(v);
+  }
+  return out;
+}
+
+export function analyzeTake(pcm, sampleRate) {
+  const n = fftSizeFor(sampleRate), hop = n >> 1, len = pcm.length;
+  let peak = 0, sq = 0, clipped = 0;
+  for (let i = 0; i < len; i++) { const a = Math.abs(pcm[i]); if (a > peak) peak = a; sq += pcm[i] * pcm[i]; if (a >= CLIP_LEVEL) clipped++; }
+  const starts = [];
+  if (len <= n) starts.push(0); else for (let s = 0; s + n <= len; s += hop) starts.push(s);
+  // 枠ごとの大きさ
+  const rms = starts.map((s) => { let e = 0; const end = Math.min(len, s + n); for (let i = s; i < end; i++) e += pcm[i] * pcm[i]; return Math.sqrt(e / n); });
+  const sorted = [...rms].sort((a, b) => b - a);
+  const top = sorted.slice(0, Math.max(1, Math.ceil(sorted.length / 4)));
+  const ref = top[Math.floor(top.length / 2)];
+  const gate = ref * Math.pow(10, -GATE_DB / 20);
+  const half = n >> 1, acc = new Float64Array(half + 1), tmp = new Float64Array(half + 1);
+  let used = 0, quiet = 0, quietLow = 0;
+  for (let j = 0; j < starts.length; j++) {
+    const isUsed = rms[j] >= gate && rms[j] > 0;
+    if (!isUsed && quiet >= 60) continue;      // 静かな枠は60枠ぶんあれば足りる
+    framePower(pcm, starts[j], n, tmp);
+    if (isUsed) { for (let k = 0; k <= half; k++) acc[k] += tmp[k]; used++; }
+    else { quietLow += bandPower(tmp, sampleRate, n, BANDS[0].lo, BANDS[0].hi); quiet++; }
+  }
+  if (used > 0) for (let k = 0; k <= half; k++) acc[k] /= used;
+  // 弾いている枠だけの大きさ（弾いていない時間を除いた音量）
+  let usedSq = 0;
+  for (let j = 0; j < starts.length; j++) if (rms[j] >= gate && rms[j] > 0) usedSq += rms[j] * rms[j];
+  const loudDb = used > 0 ? 10 * Math.log10(Math.max(usedSq / used, EPS)) : -200;
+  const bandDb = BANDS.map((b) => db(bandPower(acc, sampleRate, n, b.lo, b.hi)));
+  let lowReliable = null;
+  if (used > 0 && quiet * hop / sampleRate >= 0.3) {
+    const d = bandDb[0] - db(quietLow / quiet);
+    lowReliable = d >= 10 ? true : (d < 6 ? false : null);
+  }
+  return {
+    duration: len / sampleRate,
+    usedSeconds: used === 0 ? 0 : Math.min(len / sampleRate, (used * hop + (n - hop)) / sampleRate),
+    rmsDb: 10 * Math.log10(Math.max(sq / Math.max(1, len), EPS)),
+    loudDb,
+    peakDb: 20 * Math.log10(Math.max(peak, 1e-10)),
+    clipRatio: len ? clipped / len : 0,
+    spectrum: toPoints(acc, sampleRate, n),
+    bandDb,
+    lowReliable,
+  };
+}
+
+// 音量の言葉の境目（dBFS）。画面の音量計と、録音を受け取るかどうかの両方で使う。どれも仮の値で、実機で決め直す
+//  floor＝音量計のいちばん下／quiet＝これより小さいと「小さい」／loudPeak＝ピークがこれ以上で「大きすぎる」
+export const LEVELS = { floor: -60, quiet: -45, loudPeak: -1 };
+// 録音そのものが比べる材料にならないとき（判定を出さずに録り直してもらう）
+// 'silent'＝演奏が録れていない（マイクが切れている・ふさがっている・別のアプリに取られた、または鳴っていない）
+//           内蔵マイクは静かな部屋でも小さな雑音を拾うので、「まったくの 0」ではなく音量で見る。
+//           弾いている枠の音量が、音量計の「小さい」の境目よりさらに 5dB 小さければ、演奏は入っていないとみなす
+// 'short' ＝弾いている時間が短すぎる（1〜2音しか入らず、帯の比べ方が偶然に左右される）
+export const MIN_USED_SEC = { solo: 1.5, band: 3 };
+export const SILENT_LOUD_DB = LEVELS.quiet - 5;      // これより小さいと、演奏が入っているか分からない（'quiet'）
+export const DEAD_LOUD_DB = LEVELS.floor;            // これより小さいと、音が入っていない（'silent'）
+// 'silent'＝音が入っていない／'quiet'＝とても小さく、演奏が入っているか分からない（使う人が「このまま使う」を選べる）／'short'＝短すぎる
+export function takeProblem(a, kind) {
+  if (!a || !(a.usedSeconds > 0) || !(a.loudDb > DEAD_LOUD_DB)) return 'silent';
+  if (a.usedSeconds < (MIN_USED_SEC[kind] || MIN_USED_SEC.solo)) return 'short';
+  if (!(a.loudDb > SILENT_LOUD_DB)) return 'quiet';
+  return null;
+}
+// 判定からいちばん悪い帯を求める（埋もれている帯のうち、差が最大のもの。なければ null）
+export function worstOf(bands) {
+  let worst = null;
+  bands.forEach((b, i) => { if (b.verdict === 'buried' && (worst === null || b.gapDb > bands[worst].gapDb)) worst = i; });
+  return worst;
+}
+
+export function verdictOf(gapDb) {
+  return gapDb <= THRESH.front ? 'front' : (gapDb <= THRESH.mixed ? 'mixed' : 'buried');
+}
+
+export function compareTakes(solo, band) {
+  const bands = BANDS.map((b, i) => {
+    const gapDb = band.bandDb[i] - solo.bandDb[i];
+    return { id: b.id, name: b.name, lo: b.lo, hi: b.hi, gapDb, verdict: verdictOf(gapDb), share: Math.pow(10, -Math.max(gapDb, 0) / 20) };
+  });
+  const worst = worstOf(bands);
+  const notes = [];
+  // とても小さい音のまま使ったとき（判定は不確か）。いちばん先に出す
+  if (!(solo.loudDb > SILENT_LOUD_DB)) notes.push('solo_quiet');
+  if (!(band.loudDb > SILENT_LOUD_DB)) notes.push('band_quiet');
+  if (solo.clipRatio > 0.001) notes.push('solo_clipped');
+  if (band.clipRatio > 0.001) notes.push('band_clipped');
+  if (solo.lowReliable === false) notes.push('low_unreliable');
+  if (solo.usedSeconds < 3) notes.push('solo_short');
+  if (band.usedSeconds < 5) notes.push('band_short');
+  return { bands, worst, notes };
+}

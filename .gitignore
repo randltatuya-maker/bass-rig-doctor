@@ -1,0 +1,7 @@
+node_modules/
+__pycache__/
+tests/ui/shots/
+tests/*.png
+tests/*.wav
+tests/engine/*.wav
+fonts/chars.txt

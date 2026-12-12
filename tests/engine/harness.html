@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>engine の確認用ページ</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body>
+<!-- browser_test.py が使う最小のページ。ボタンは「利用者の操作」として押すため -->
+<button id="open">マイクを開く</button>
+<button id="play">全体を聴く</button>
+<button id="playband">胴だけ聴く</button>
+<button id="stop">止める</button>
+<pre id="out"></pre>
+<script type="module">
+  import { createEngine } from '../../js/engine.js';
+  import { BANDS, N_POINTS, pointFreq } from '../../js/analysis.js';
+
+  const q = new URLSearchParams(location.search);
+  if (q.get('noworklet') === '1') { delete window.AudioWorkletNode; }   // ScriptProcessorNode に落ちる道を試す
+
+  const eng = createEngine();
+  const H = window.H = { eng, BANDS, N_POINTS, levels: [], plays: [], opened: null, error: null, take: null, playErr: null };
+  eng.on('level', (d) => { H.levels.push({ t: performance.now(), ...d }); if (H.levels.length > 400) H.levels.shift(); });
+  eng.on('play', (d) => H.plays.push({ t: performance.now(), ...d }));
+
+  const argmax = (a) => { let m = 0; for (let i = 1; i < a.length; i++) if (a[i] > a[m]) m = i; return m; };
+  H.peakFreq = (spec) => pointFreq(argmax(spec));
+  H.summary = (take) => ({
+    kind: take.kind, sampleRate: take.sampleRate, n: take.pcm.length,
+    a: { ...take.analysis, spectrum: undefined, peakFreq: H.peakFreq(take.analysis.spectrum) },
+  });
+  H.tryCode = async (fn) => { try { await fn(); return 'no-error'; } catch (e) { return (e && e.code) || ('nocode:' + e); } };
+
+  document.getElementById('open').onclick = async () => {
+    try { H.opened = await eng.open(); } catch (e) { H.error = { code: e.code, message: e.message }; }
+  };
+  const playWith = (opts) => async () => {
+    try { await eng.play(H.take, opts); } catch (e) { H.playErr = { code: e.code, message: e.message }; }
+  };
+  document.getElementById('play').onclick = playWith({});
+  document.getElementById('playband').onclick = playWith({ bandId: 'dou' });
+  document.getElementById('stop').onclick = () => eng.stop();
+  H.ready = true;
+</script>
+</body>
+</html>
