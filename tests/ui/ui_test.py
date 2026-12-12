@@ -437,6 +437,44 @@ async def run_viewport(gate, browser, base, w, h):
     await ctx.close()
 
 
+# 横に広い画面・低い画面（PC の Chrome、タブレット、スマホの横向き）でも、主な操作が画面の中にあること
+WIDE = [(1920, 900), (1366, 700), (1024, 1366), (800, 360)]
+IN_VIEW = """(sel) => { const e = document.querySelector(sel); if (!e) return 'なし'; const r = e.getBoundingClientRect();
+  return (r.top >= -1 && r.left >= -1 && r.bottom <= innerHeight + 1 && r.right <= innerWidth + 1 && r.width >= 44 && r.height >= 44) ? 'ok' : `外（top ${Math.round(r.top)} bottom ${Math.round(r.bottom)} 画面 ${innerHeight}）`; }"""
+REACH = """(sel) => { const e = document.querySelector(sel); if (!e) return 'なし'; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect();
+  return (r.top >= -1 && r.bottom <= innerHeight + 1) ? 'ok' : `送っても届かない（top ${Math.round(r.top)} bottom ${Math.round(r.bottom)} 画面 ${innerHeight}）`; }"""
+async def run_wide(gate, browser, base, w, h):
+    errors = []
+    ctx = await browser.new_context(viewport={"width": w, "height": h})
+    pg = await ctx.new_page()
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    low = h < 560
+    async def need(sel, label):
+        r = await pg.evaluate(REACH if low and "stop" not in sel else IN_VIEW, sel)      # 「止める」は、低い画面でも送らずに見えること
+        if r == "ok": gate.ok(f"{w}x{h} {label}", "画面の中にある" if not (low and "stop" not in sel) else "縦に送れば届く")
+        else: gate.fail(f"{w}x{h} {label}", f"{sel} が {r}")
+    await pg.goto(base + "index.html?mock=1")
+    await pg.wait_for_selector("#app.idle [data-act=rec-solo]")
+    await settle(pg)
+    await need("[data-act=rec-solo]", "置く前：録るボタン")
+    colw = await pg.evaluate("document.querySelector('.lead').getBoundingClientRect().width")
+    if colw > 482: gate.fail(f"{w}x{h}", f"中身の幅が {colw:.0f}px（480px まで）")
+    await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_idle.png"))
+    await pg.click("[data-act=rec-solo]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(900)
+    await need("[data-act=stop]", "録音中：止めるボタン")
+    await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_rec.png"))
+    await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.idle [data-act=rec-band]"); await settle(pg)
+    await pg.evaluate("document.querySelector('[data-act=rec-band]').scrollIntoView({ block: 'center' })")
+    await pg.click("[data-act=rec-band]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(700)
+    await need("[data-act=stop]", "録音中（2回目）：止めるボタン")
+    await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.result"); await settle(pg)
+    await need("[data-act=play-band]", "結果：聴くボタン")
+    await need("[data-act=save]", "結果：記録に残す")
+    await pg.screenshot(path=os.path.join(SHOTS, f"wide_{w}x{h}_result.png"))
+    if errors: gate.fail(f"{w}x{h}", "コンソールにエラー: " + " | ".join(errors[:3]))
+    await ctx.close()
+
+
 async def main():
     os.makedirs(SHOTS, exist_ok=True)
     for f in os.listdir(SHOTS):
@@ -460,6 +498,11 @@ async def main():
                     await run_viewport(gate, browser, base, w, h)
                 except Exception as e:
                     gate.fail(f"{w}x{h}", f"操作の途中で止まった: {type(e).__name__}: {str(e).splitlines()[0]}")
+            for w, h in WIDE:
+                try:
+                    await run_wide(gate, browser, base, w, h)
+                except Exception as e:
+                    gate.fail(f"{w}x{h}", f"広い画面の確認の途中で止まった: {type(e).__name__}: {str(e).splitlines()[0]}")
             await browser.close()
     finally:
         srv.terminate()
