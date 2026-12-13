@@ -15,6 +15,20 @@ SCRUB_NOW = """(() => { const b = document.querySelector('[data-scrub-bar]'), l 
 def ok(m): print("  ok  ", m)
 def ng(m): print("  NG  ", m); fails.append(m)
 
+# 鳴らしている音量（AudioContext で作った GainNode）を、試験から読めるようにする
+GAINS = "(() => { const P = BaseAudioContext.prototype, cg = P.createGain; window.__gains = []; P.createGain = function (...a) { const g = cg.apply(this, a); if (this instanceof AudioContext) window.__gains.push(g); return g; }; })();"
+
+def expected_tone():
+    """アンプの前の通し：1回目＝前半（ベース単体）の 1.5〜8.5 秒、2回目＝マイクを開き直してからの 17〜26 秒（バンドの区間）"""
+    js = r'''
+import fs from "node:fs"; import {analyzeTake, compareTone, TONE_WORD} from "./js/analysis.js";
+const b=fs.readFileSync("tests/e2e-input-48k.wav"); const pcm=new Int16Array(b.buffer, b.byteOffset+44, (b.length-44)/2);
+const f=Float32Array.from(pcm, v=>v/32767), sr=48000;
+const t=compareTone(analyzeTake(f.subarray(sr*1.5, sr*8.5), sr), analyzeTake(f.subarray(sr*17, sr*26), sr));
+console.log(JSON.stringify({words:t.bands.map(x=>TONE_WORD[x.verdict]), diffs:t.bands.map(x=>x.diffDb), level:t.levelDiffDb, focus:t.focus, names:t.bands.map(x=>x.name)}));'''
+    out = subprocess.run(["node", "--input-type=module", "-e", js], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
 def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
@@ -429,6 +443,136 @@ async def main():
             await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_120s.png"))
             if errors: ng("120秒の確認でエラー: " + " | ".join(errors[:5]))
             await pg.evaluate("import('./js/store.js').then(st => Promise.all([st.deleteTakePcm('pending', 'solo'), st.deleteTakePcm('pending', 'band')]))")
+            await ctx.close(); await b.close()
+            print("== アンプの前で確かめる（本物の録音部品）")
+            et = expected_tone()
+            print("       node で計算した差:", et["words"], [round(d, 1) for d in et["diffs"]], "全体の音量の差", round(et["level"], 1))
+            b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={WAV}"])
+            ctx = await b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, permissions=["microphone"])
+            await ctx.add_init_script(AUD); await ctx.add_init_script(GAINS)
+            pg = await ctx.new_page(); errors = []
+            pg.on("console", lambda m: m.type == "error" and errors.append(m.text))
+            pg.on("pageerror", lambda e: errors.append("uncaught: " + str(e)))
+            await pg.goto(base + "index.html")
+            await pg.wait_for_selector("#app.idle [data-act=rec-solo]", timeout=15000)
+            await pg.wait_for_function("document.querySelector('.live .mic') && document.querySelector('.live .mic').textContent.includes('内蔵')", timeout=8000)
+            t0 = time.time()       # マイクを開いた（にせの入力が頭から流れ始めた）時刻
+            await pg.locator("h1.lead").tap()
+            await pg.click("[data-act=place-amp]"); await pg.wait_for_selector("#app.idle [data-act=rec-amp]")
+            if (await pg.text_content("#app .brand")).strip() == "アンプ前チェック": ok("アンプの前に切り替えた（マイクは開いたまま）")
+            else: ng("アンプの前に切り替えられない")
+            await pg.fill("#amp-name", "スタジオのアンプ")
+            await pg.wait_for_timeout(max(0, int((t0 + 1.5 - time.time()) * 1000)))
+            await pg.click("[data-act=rec-amp]"); await pg.wait_for_selector("#app.rec")
+            await pg.wait_for_timeout(max(0, int((t0 + 8.5 - time.time()) * 1000)))
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.result .band-row", timeout=15000)
+            await pg.wait_for_timeout(800)
+            lead = (await pg.text_content("h1.lead") or "").strip()
+            if lead == "録った音の形。" and not await pg.locator(".band-row .vw").count(): ok("1回目：比べる相手なしの結果（形だけ、判定の言葉なし）")
+            else: ng(f"1回目の結果がおかしい（{lead!r}）")
+            # この音を、比べる相手にする → 記録に残す画面 → 置く前（マイクを開き直す）
+            await pg.click("[data-act=ref-this]"); await pg.wait_for_selector("#f-name")
+            await pg.click("[data-act=save-do]"); await pg.wait_for_selector("#app.idle [data-act=rec-amp]", timeout=10000)
+            await pg.wait_for_function("document.querySelector('.live .mic') && document.querySelector('.live .mic').textContent.includes('内蔵')", timeout=8000)
+            t1 = time.time()       # マイクを開き直すと、にせの入力は頭からもう一度流れる
+            ref_row = (await pg.text_content("[data-ref-row]") or "").replace("\n", " ")
+            if "スタジオのアンプ" in ref_row: ok("比べる相手にして、置く前の画面に戻った（比べる相手の行に名前）")
+            else: ng(f"比べる相手の行がおかしい（{ref_row!r}）")
+            # 2回目：にせの入力の別の区間（17〜26 秒＝ほかの楽器が入った区間）を録る
+            await pg.wait_for_timeout(max(0, int((t1 + 17 - time.time()) * 1000)))
+            await pg.click("[data-act=rec-amp]"); await pg.wait_for_selector("#app.rec")
+            await pg.wait_for_timeout(max(0, int((t1 + 26 - time.time()) * 1000)))
+            await pg.click("[data-act=stop]"); await pg.wait_for_selector("#app.result .band-row .vw", timeout=20000)
+            await pg.wait_for_timeout(1800)
+            words = [x.strip() for x in await pg.locator(".band-row .vw").all_text_contents()]
+            lead = (await pg.text_content("h1.lead") or "").replace("\n", "").strip()
+            want = f"{et['names'][et['focus']]}が、{words[et['focus']] if et['focus'] is not None else ''}。"
+            if words == et["words"]: ok(f"2回目：画面の帯の判定が node の compareTone と同じ（{words}）")
+            else: ng(f"2回目：画面 {words} ≠ 計算 {et['words']}")
+            if et["focus"] is not None and lead == want: ok(f"見出しがいちばん違う帯（{lead}）")
+            else: ng(f"見出しがおかしい（{lead!r}）")
+            await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_amp_result.png"))
+            # 聴き比べ：いま録った音 → 比べる相手。2つの音量をそろえて鳴らす（大きい方を全体の音量の差だけ下げる）
+            ui_gain = lambda: pg.evaluate("+document.querySelector('[data-listen]').dataset.gainDb")
+            last_gain = "window.__gains[window.__gains.length - 1].gain.value"
+            await pg.click("[data-act=play-all]"); await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === 'all'", timeout=8000)
+            await pg.wait_for_timeout(300)
+            g_cur, u_cur, a_cur = await pg.evaluate(last_gain), await ui_gain(), await pg.evaluate("window.__audio.active")
+            await pg.click("[data-act=src-ref]")
+            await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === ''", timeout=5000)
+            await pg.wait_for_timeout(250)       # 止めた音の ended が届くまで
+            a_stop = await pg.evaluate("window.__audio.active")
+            await pg.click("[data-act=play-all]"); await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === 'all'", timeout=8000)
+            await pg.wait_for_timeout(300)
+            g_ref, u_ref, a_ref, kind = await pg.evaluate(last_gain), await ui_gain(), await pg.evaluate("window.__audio.active"), await pg.evaluate("document.querySelector('[data-listen]').dataset.kind")
+            import math
+            ratio_db = 20 * math.log10(g_cur / g_ref)
+            if a_cur == 1 and a_stop == 0 and a_ref == 1 and kind == "ref" and abs(ratio_db - (u_cur - u_ref)) < 0.05 and abs(-ratio_db - et["level"]) < 1.0:
+                ok(f"タブを切り替えて聴き比べられ、2つの音量をそろえて鳴らす（いま録った音 {20*math.log10(g_cur):.1f}dB／比べる相手 {20*math.log10(g_ref):.1f}dB、差 {ratio_db:.1f}dB ≒ −全体の音量の差 {et['level']:.1f}dB）")
+            else: ng(f"聴き比べの音量がおかしい（cur {g_cur} {u_cur} / ref {g_ref} {u_ref} / 鳴っている {a_cur},{a_stop},{a_ref} / {kind}）")
+            await pg.click("[data-act=play-all]"); await pg.wait_for_timeout(200)
+            # 帯だけ聴く：2つの録音で補う量をそろえ、そのうえで同じく音量の差をそろえる
+            await pg.click("[data-act=play-band]"); await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing !== '' && document.querySelector('[data-listen]').dataset.playing !== 'all'", timeout=15000)
+            await pg.wait_for_timeout(200); gb_ref = await pg.evaluate(last_gain); u_ref2 = await ui_gain()
+            await pg.click("[data-act=src-cur]"); await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing === ''", timeout=5000)
+            await pg.click("[data-act=play-band]"); await pg.wait_for_function("document.querySelector('[data-listen]').dataset.playing !== '' && document.querySelector('[data-listen]').dataset.playing !== 'all'", timeout=15000)
+            await pg.wait_for_timeout(200); gb_cur = await pg.evaluate(last_gain); u_cur2 = await ui_gain()
+            rb = 20 * math.log10(gb_cur / gb_ref)
+            if abs(rb - (u_cur2 - u_ref2)) < 0.05 and abs(rb + et["level"]) < 1.0 and await pg.evaluate("window.__audio.active") == 1: ok(f"帯だけ聴くときも、補う量は2つで同じで、差は全体の音量の差だけ（{rb:.2f}dB）")
+            else: ng(f"帯だけ聴くときの音量がおかしい（{gb_ref} {u_ref2} / {gb_cur} {u_cur2}）")
+            # 小さい方（比べる相手）は上げ、大きい方は足りない分だけ下げる。画面の差と実際の GainNode の差の一致は上で 0.05dB まで確かめている。ここは node の計算（区間が少しずれる）との比べ
+            if u_ref > 0 and u_cur <= 0 and abs((u_cur - u_ref) + et["level"]) < 1.0: ok(f"聴き比べは、小さい方（比べる相手）を {u_ref:.1f}dB 上げ、足りない分だけ大きい方を {u_cur:.1f}dB 下げる")
+            else: ng(f"聴き比べの上げ下げがおかしい（比べる相手 {u_ref} / いま録った音 {u_cur}）")
+            await pg.click("[data-act=play-band]"); await pg.wait_for_timeout(300)
+            if await pg.evaluate("window.__audio.active") == 0: ok("止めると、鳴っている音は0")
+            else: ng("止めても音が残っている")
+            # 読み込み直しても、結果が戻る（アンプの前の録りかけ）
+            await pg.reload()
+            try:
+                await pg.wait_for_selector("#app.result .band-row .vw", timeout=20000)
+                await pg.wait_for_timeout(1500)
+                words2 = [x.strip() for x in await pg.locator(".band-row .vw").all_text_contents()]
+                st = (await pg.locator("#app .status").first.text_content()) if await pg.locator("#app .status").count() else ""
+                if words2 == et["words"] and "戻しました" in (st or "") and (await pg.text_content("#app .brand")).strip() == "アンプ前チェック": ok("読み込み直しても、アンプの前の結果が戻る")
+                else: ng(f"読み込み直したあとの結果がおかしい（{words2} / {st!r}）")
+            except Exception:
+                ng("読み込み直すと、アンプの前の結果が消える")
+            # 保存していない結果を見ている間に、客席の持ち帰りリンクを開いて読み込み直し、戻るでリンクを閉じる
+            # → 保存していない結果（比べた結果）に戻る。比べる相手もそのまま
+            code = await pg.evaluate("""async () => { const m = await import('./js/mock-engine.js'), a = await import('./js/analysis.js'); const au = m.synthMockAudio({});
+              const c = a.compareTakes(a.analyzeTake(au.solo, au.sampleRate), a.analyzeTake(au.band, au.sampleRate));
+              return (await import('./js/share.js')).encodeSession({ venue: '共有の会場', date: '2026-12-02', comparison: c, soloSpectrum: [], bandSpectrum: [], mock: false }); }""")
+            await pg.evaluate("(c) => { location.hash = 'd=' + c; }", code)
+            await pg.wait_for_selector("#app.result .no-audio", timeout=10000)
+            await pg.reload()
+            await pg.wait_for_selector("#app.result .no-audio", timeout=20000); await pg.wait_for_timeout(1500)
+            await pg.locator("h1.lead").tap(); await pg.wait_for_timeout(300)
+            lab = (await pg.locator("[data-act=new]").text_content() or "").strip()
+            await pg.go_back()
+            try:
+                await pg.wait_for_selector("#app.result .band-row .vw", timeout=10000); await pg.wait_for_timeout(1500)
+                words3 = [x.strip() for x in await pg.locator(".band-row .vw").all_text_contents()]
+                st = (await pg.locator("#app .status").first.text_content()) if await pg.locator("#app .status").count() else ""
+                sub = (await pg.locator("#app .lead-sub").first.text_content() or "").strip()
+                if lab == "録った結果に戻る" and words3 == et["words"] and "録った結果に戻りました" in (st or "") and "スタジオのアンプ" in sub and (await pg.text_content("#app .brand")).strip() == "アンプ前チェック":
+                    ok("リンクを見ている間に読み込み直しても、閉じると保存していないアンプの前の結果（比べる相手つき）に戻る")
+                else: ng(f"リンクを閉じたあとがおかしい（{lab!r} / {words3} / {st!r} / {sub!r}）")
+            except Exception:
+                ng("リンクを見ている間に読み込み直すと、閉じても保存していないアンプの前の結果に戻らない")
+            await pg.locator("h1.lead").tap(); await pg.wait_for_timeout(300)
+            # 記録に残す → 一覧に出る
+            await pg.locator("h1.lead").tap(); await pg.wait_for_timeout(200)
+            await pg.click("[data-act=save]"); await pg.fill("#f-name", "会場のアンプ"); await pg.click("[data-act=save-do]")
+            await pg.wait_for_selector("#app.result .status")
+            await pg.click(".status-row [data-act=list]"); await pg.wait_for_selector("#app.list .item")
+            items = await pg.evaluate("[...document.querySelectorAll('.item')].map(i => [i.dataset.mode, i.querySelector('.item-main b').textContent.trim(), (i.querySelector('.item-ref') || {}).textContent || ''])")
+            if len(items) == 2 and all(x[0] == "amp" for x in items) and any("会場のアンプ" in x[1] and "比べる相手：スタジオのアンプ" in x[2] for x in items): ok(f"記録に残すと、一覧に出る（{[x[1] for x in items]}）")
+            else: ng(f"一覧がおかしい（{items}）")
+            left = await pg.evaluate("import('./js/store.js').then(async st => !!(await st.loadTakePcm('pending-amp', 'solo')))")
+            if not left: ok("記録に残したら、アンプの前の録りかけは片づく")
+            else: ng("記録に残しても、アンプの前の録りかけが残っている")
+            if errors: ng("アンプの前の通しでエラー: " + " | ".join(errors[:5]))
+            else: ok("アンプの前の通しで、コンソールにエラーなし")
             await ctx.close(); await b.close()
     finally:
         srv.terminate()

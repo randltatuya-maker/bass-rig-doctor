@@ -193,3 +193,68 @@ export function compareTakes(solo, band) {
   if (band.usedSeconds < 5) notes.push('band_short');
   return { bands, worst, notes };
 }
+
+// ---- アンプの前で確かめる（同じスマホ・同じ距離で録った2つの録音を比べる） ----
+// 境目（dB）。全体の音量をそろえたうえでの帯ごとの差が、これ以上なら「強い」、−これ以下なら「弱い」、その間は「同じくらい」。
+// 仮の値（THRESH と同じく、実機で録った音で決め直す）。変えるときはここだけを直す
+export const TONE = { same: 3 };
+export const TONE_WORD = { more: '強い', same: '同じくらい', less: '弱い' };
+export const TONE_KANJI = { more: '強', same: '同', less: '弱' };
+// 小さい音・短い・割れ・低い音が拾えていない、の目安（客席チェックの compareTakes と同じ考え方）。短いの目安は単体と同じ 3 秒
+const TONE_SHORT_SEC = 3;
+
+export function toneVerdict(diffDb) {
+  return diffDb >= TONE.same ? 'more' : (diffDb <= -TONE.same ? 'less' : 'same');
+}
+
+// 1つの録音についての注意。prefix は 'ref'（比べる相手）か 'cur'（いま録った音）
+export function takeNotes(a, prefix) {
+  const out = [];
+  if (!a) return out;
+  if (!(a.loudDb > SILENT_LOUD_DB)) out.push(prefix + '_quiet');
+  if (a.clipRatio > 0.001) out.push(prefix + '_clipped');
+  if (a.lowReliable === false) out.push(prefix + '_low');
+  if (a.usedSeconds < TONE_SHORT_SEC) out.push(prefix + '_short');
+  return out;
+}
+
+// 記録に残す・比べる相手の写しに入れる分だけを取り出す（図の点は普通の配列にする）
+export function summarizeTake(a) {
+  return {
+    bandDb: Array.from(a.bandDb), spectrum: Array.from(a.spectrum || []),
+    loudDb: a.loudDb, rmsDb: a.rmsDb, peakDb: a.peakDb, clipRatio: a.clipRatio,
+    usedSeconds: a.usedSeconds, duration: a.duration, lowReliable: a.lowReliable === undefined ? null : a.lowReliable,
+  };
+}
+
+// 2つの録音の違い。ref＝比べる相手、cur＝いま録った音（どちらも analyzeTake の結果か summarizeTake の写し）
+// raw_i = cur.bandDb[i] − ref.bandDb[i]、levelDiffDb = raw の中央値（全体の音量の差）、diffDb_i = raw_i − levelDiffDb（形の違い）
+// 平均ではなく中央値にする：1〜2本の帯だけが違うとき、平均だと変わっていない帯にまで逆向きの差が付くため（変わっていない帯は 0 のまま）
+export function median(xs) {
+  const a = [...xs].sort((x, y) => x - y), n = a.length;
+  return n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2;
+}
+export function compareTone(ref, cur) {
+  const raw = BANDS.map((b, i) => cur.bandDb[i] - ref.bandDb[i]);
+  const levelDiffDb = median(raw);
+  const bands = BANDS.map((b, i) => {
+    const diffDb = raw[i] - levelDiffDb;
+    return { id: b.id, name: b.name, lo: b.lo, hi: b.hi, diffDb, verdict: toneVerdict(diffDb) };
+  });
+  const notes = [...takeNotes(ref, 'ref'), ...takeNotes(cur, 'cur')];
+  // とても小さい音のまま使ったときは、いちばん先に出す
+  notes.sort((a, b) => (/_quiet$/.test(b) ? 1 : 0) - (/_quiet$/.test(a) ? 1 : 0));
+  return { bands, levelDiffDb, focus: toneFocus(bands), notes };
+}
+// |diffDb| が最大で、かつ 'same' でない帯の番号。なければ null
+export function toneFocus(bands) {
+  let f = null;
+  bands.forEach((b, i) => { if (b.verdict !== 'same' && (f === null || Math.abs(b.diffDb) > Math.abs(bands[f].diffDb))) f = i; });
+  return f;
+}
+
+// 比べる相手がないとき：その録音の中でいちばん大きい帯を 0 として、各帯が何dB下か（判定の言葉は付けない）
+export function shapeOf(a) {
+  const top = Math.max(...a.bandDb);
+  return BANDS.map((b, i) => ({ id: b.id, name: b.name, lo: b.lo, hi: b.hi, relDb: a.bandDb[i] - top }));
+}

@@ -17,7 +17,8 @@ function rng(seed) {
 
 // ベースの音：開放弦あたりの音を順に弾く（倍音つき、弾くたびに減衰）
 const NOTES = [41.2, 41.2, 55, 73.42, 55, 98, 73.42, 30.87, 41.2, 61.74, 55, 82.41];
-function bassLine(sec, sr, { rests }) {
+// shape(f)：周波数ごとの大きさ（倍）。アンプの前の見本で、アンプやつまみの違いの代わりに使う
+function bassLine(sec, sr, { rests, shape = null }) {
   const n = Math.round(sec * sr), out = new Float32Array(n), rand = rng(7);
   const noteLen = 0.5, restEvery = 4;   // 4音ごとに休み（単体のとき）
   let t = 0, idx = 0;
@@ -28,7 +29,7 @@ function bassLine(sec, sr, { rests }) {
       const f0 = NOTES[idx % NOTES.length], i0 = Math.round(t * sr), i1 = Math.min(n, Math.round((t + len) * sr));
       for (let k = 1; k <= 40; k++) {
         const f = f0 * k; if (f > sr / 2 - 200) break;
-        const amp = 0.08 / Math.pow(k, 0.85), ph = rand() * 2 * Math.PI, decay = 2 + k * 0.15;
+        const amp = 0.08 / Math.pow(k, 0.85) * (shape ? shape(f) : 1), ph = rand() * 2 * Math.PI, decay = 2 + k * 0.15;
         const w = 2 * Math.PI * f / sr;
         for (let i = i0; i < i1; i++) {
           const tt = (i - i0) / sr;
@@ -73,6 +74,7 @@ function bandBed(sec, sr, powers /*帯ごとの平均パワー*/) {
 }
 
 const fromDb = (d) => Math.pow(10, d / 10);
+const MOCK_BAND_GAIN = 2;
 
 // 見本の音を作る。→ { sampleRate, solo: Float32Array, band: Float32Array }
 export function synthMockAudio(opts = {}) {
@@ -99,6 +101,19 @@ export function synthMockAudio(opts = {}) {
   const band = new Float32Array(bassInBand.length);
   for (let i = 0; i < band.length; i++) band[i] = Math.max(-1, Math.min(1, bassInBand[i] + bed[i]));   // マイクと同じく ±1 で頭打ち
   return { sampleRate: sr, solo, band };
+}
+
+// アンプの前の見本の音：録るたびに A → B → C → A …と替わる（見本で「強い」「弱い」「同じくらい」がすべて出るように）。
+//  A＝基準のアンプ。B＝胴を持ち上げ、アタックを削ったアンプ（つまみを変えた後の代わり）。C＝A をそのまま 6dB 小さくしたもの（形は同じ）
+export const AMP_SHAPES_DB = [[0, 0, 0, 0, 0], [0, 0, 9, 0, -7], [0, 0, 0, 0, 0]];
+export const AMP_SCALE = [1, 1, 0.5];
+export const MOCK_AMP_SEC = 10;
+export function synthAmpAudio(i) {
+  const n = ((i % 3) + 3) % 3, g = AMP_SHAPES_DB[n], sr = MOCK_SAMPLE_RATE;
+  const shape = (f) => { const bi = BANDS.findIndex((b) => f >= b.lo && f < b.hi); return bi < 0 ? 1 : Math.pow(10, g[bi] / 20); };
+  const pcm = bassLine(MOCK_AMP_SEC, sr, { rests: true, shape });
+  if (AMP_SCALE[n] !== 1) for (let k = 0; k < pcm.length; k++) pcm[k] *= AMP_SCALE[n];
+  return { sampleRate: sr, pcm };
 }
 
 // 再生の位置と範囲（engine.js と同じ決まり）。範囲が 0.5 秒より短ければくり返さない。offset が範囲の外なら start から
@@ -128,6 +143,7 @@ export function createEngine(options = {}) {
   const emit = (ev, data) => { for (const cb of listeners[ev] || []) { try { cb(data); } catch (e) { console.error(e); } } };
   let audio = null;               // 合成した音（初回に作る）
   let opened = false, timer = null, takeKind = null, takeStart = 0, idleKind = 'solo';
+  let takeAmp = false, ampN = 0, lastPlay = null;   // アンプの前の見本は、録るたびに替わる（synthAmpAudio）
   let sliceSpectra = null;        // 1秒ずつの図（'level' 用）
   let ctx = null, src = null, playTimer = null, levelTick = 0, playToken = 0, clock = null;
 
@@ -184,9 +200,11 @@ export function createEngine(options = {}) {
     on(ev, cb) { (listeners[ev] || (listeners[ev] = new Set())).add(cb); return () => listeners[ev].delete(cb); },
     async resume() { return opened; },
     isRunning() { return opened; },
-    startTake(kind) {
+    // opts.amp：アンプの前の録音（engine.js は opts を使わない。見本の音を替えるためだけ）
+    startTake(kind, opts) {
       if (!opened) throw new Error('open() の前には録れません');
       takeKind = kind === 'band' ? 'band' : 'solo'; takeStart = performance.now();
+      takeAmp = !!(opts && opts.amp);
     },
     elapsed() { return takeKind ? (performance.now() - takeStart) / 1000 : 0; },
     async stopTake() {
@@ -194,6 +212,11 @@ export function createEngine(options = {}) {
       takeKind = null; idleKind = kind === 'solo' ? 'band' : 'solo';
       ensureAudio();
       await new Promise((r) => setTimeout(r, 0));
+      if (takeAmp) {
+        takeAmp = false;
+        const x = synthAmpAudio(ampN++);
+        return { kind: 'solo', sampleRate: x.sampleRate, pcm: x.pcm, analysis: analyzeTake(x.pcm, x.sampleRate) };
+      }
       const pcm = audio[kind];
       return { kind, sampleRate: audio.sampleRate, pcm, analysis: analyzeTake(pcm, audio.sampleRate) };
     },
@@ -204,6 +227,7 @@ export function createEngine(options = {}) {
       const dur = take && take.pcm ? take.pcm.length / take.sampleRate : 1;
       const span = playSpan(dur, opts);
       const info = { playing: true, kind: take && take.kind || null, bandId, duration: dur, offset: span.offset, loop: span.loop ? { ...span.loop } : null };
+      lastPlay = { bandId, gainDb: Number.isFinite(opts.gainDb) ? opts.gainDb : null, bandGainDb: Number.isFinite(opts.bandGainDb) ? opts.bandGainDb : null };
       try {
         const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
         if (!AC || !take || !take.pcm) throw new Error('no audio');
@@ -219,9 +243,10 @@ export function createEngine(options = {}) {
           const b = BANDS.find((x) => x.id === bandId);
           const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = b.lo; hp.Q.value = 0.707;
           const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = b.hi; lp.Q.value = 0.707;
-          const g = ctx.createGain(); g.gain.value = 2;   // 帯だけだと小さいので補う（見本なので固定）
+          const g = ctx.createGain(); g.gain.value = Number.isFinite(opts.bandGainDb) ? Math.pow(10, opts.bandGainDb / 20) : MOCK_BAND_GAIN;   // 帯だけだと小さいので補う（見本なので固定）
           node.connect(hp); hp.connect(lp); lp.connect(g); node = g;
         }
+        if (Number.isFinite(opts.gainDb)) { const g2 = ctx.createGain(); g2.gain.value = Math.pow(10, opts.gainDb / 20); node.connect(g2); node = g2; }
         node.connect(ctx.destination);
         const me = src;
         src.onended = () => { if (src === me) { src = null; clock = null; emit('play', { playing: false, kind: null, bandId: null }); } };
@@ -237,6 +262,12 @@ export function createEngine(options = {}) {
         if (!span.loop) playTimer = setTimeout(() => { playTimer = null; clock = null; emit('play', { playing: false, kind: null, bandId: null }); }, Math.max(0, dur - span.offset) * 1000);
       }
     },
+    // 帯だけの音の補う量（見本なので固定）。engine.js と同じ形
+    async bandInfo(take, bandId) {
+      if (!BANDS.some((b) => b.id === bandId)) throw new Error('帯の指定が正しくありません: ' + bandId);
+      return { gain: MOCK_BAND_GAIN, peak: 0 };
+    },
+    get _lastPlay() { return lastPlay; },
     // いま鳴っている位置（秒）。くり返しの折り返しも含める。鳴っていなければ null
     position() {
       const c = clock; if (!c) return null;

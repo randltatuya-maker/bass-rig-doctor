@@ -375,6 +375,133 @@ async def run_reduced(gate, browser, base, w, h):
     await ctx.close()
 
 
+# アンプの前：タブの下線（客席／アンプの前、比べる相手／いま録った音）と、結果が出た瞬間の順番の案内（比べる相手なし・あり・録り直し）
+AMP_READ_JS = r"""() => ({
+  gaps: [...document.querySelectorAll('#app .band-row .gap')].map(s => s.firstChild.textContent.trim()),
+  words: [...document.querySelectorAll('#app .band-row .vw')].map(s => s.textContent.trim()),
+  pressed: [...document.querySelectorAll('#app .band-row')].map(r => r.getAttribute('aria-pressed')),
+  ghosts: document.querySelectorAll('.row-ghost, .screen-ghost, .vw-old, .row-flash, .pulse-ring, .tk').length,
+})"""
+AMP_EXPECT_JS = r"""async ([i, j]) => {
+  const m = await import('./js/mock-engine.js'), a = await import('./js/analysis.js');
+  const an = (k) => { const x = m.synthAmpAudio(k); return a.analyzeTake(x.pcm, x.sampleRate); };
+  const sd = (g) => { const r = Math.round(g); return r > 0 ? '+' + r : (r < 0 ? '−' + Math.abs(r) : '0'); };
+  const t = a.compareTone(an(i), an(j));
+  return { gaps: t.bands.map(b => sd(b.diffDb)), words: t.bands.map(b => a.TONE_WORD[b.verdict]), focus: t.focus };
+}"""
+
+
+async def run_amp_motion(gate, browser, base, w, h):
+    L = f"{w}x{h} アンプ"
+    shots = (w, h) == (390, 844)
+    errors = []
+    ctx, pg = await new_page(browser, w, h, errors, False, base)
+    await pg.goto(base + "index.html?mock=1")
+    await pg.wait_for_selector("#app.idle .mic:has-text('見本')")
+    seen = []
+    # タブの下線（客席 → アンプの前）：作り直した線が前の位置から transform ですべる
+    await js_click(pg, "[data-act=place-amp]")
+    a = await anims(pg); seen += a
+    gate.check(any("src-ind" in x["cls"] and x["props"] and "transform" in x["props"] for x in a) and has(a, cls="ln", prop="transform"),
+               f"{L} 置く場所のタブ", "下線が transform ですべり、見出しが下から入る", json.dumps([(x["cls"], x["props"]) for x in a], ensure_ascii=False))
+    await frames(pg, "amp_place_tab", [0, 120, 250], shots)
+    await settle(pg)
+    al = await pg.evaluate("(() => { const i = document.querySelector('.place-tabs .src-ind').getBoundingClientRect(), t = document.querySelector('[data-act=place-amp]').getBoundingClientRect(); return [Math.abs(i.left - t.left) < 1, Math.abs(i.right - t.right) < 1]; })()")
+    gate.check(al == [True, True], f"{L} 置く場所のタブ 終わった後", "下線が「アンプの前」の真下", str(al))
+    # 録音の始まり・終わり（客席と同じ）
+    await js_click(pg, "[data-act=rec-amp]", "#app.rec")
+    a = await anims(pg); seen += a
+    gate.check(has(a, tag="MAIN", prop="clipPath"), f"{L} 録音の始まり", "朱が丸く広がる")
+    await pg.evaluate(THAW_JS); await settle(pg); await pg.wait_for_timeout(600)
+    # 結果（比べる相手なし）が出た瞬間：見出し → 図（青）→ 帯の行のバーと数字 → 選んだ帯 → 聴くボタン
+    await js_click(pg, "[data-act=stop]", "#app.result .band-row .tk")
+    a = await anims(pg); seen += a
+    gate.check(has(a, cls="screen-ghost", prop="clipPath") and has(a, cls="ln", prop="transform") and has(a, cls="reg-b", prop="clipPath") and has(a, cls="b", prop="transform")
+               and has(a, cls="tk") and has(a, cls="row-ghost", prop="clipPath") and has(a, cls="pulse-ring"),
+               f"{L} 結果（相手なし）が出た瞬間", "朱が引き、見出し・図（青は clip-path）・バー・数字・選択の印・脈が動く")
+    ends = [x["end"] for x in a if x["cls"] != "screen-ghost" and isinstance(x["end"], (int, float))]
+    gate.check(max(ends) <= 1500, f"{L} 結果（相手なし） 長さ", f"{max(ends):.0f}ms で終わる")
+    await frames(pg, "amp_result_noref", [0, 200, 500, 1000, 1500], shots)
+    await settle(pg)
+    fin = await pg.evaluate(AMP_READ_JS)
+    gate.check(fin["ghosts"] == 0 and fin["pressed"].count("true") == 1, f"{L} 結果（相手なし） 終わった後", "重ねた物が残らず、選んだ帯は1つ", str(fin))
+    # 比べる相手にして、もう一度録る → 結果（比べる相手あり）
+    await pg.click("[data-act=ref-this]"); await pg.wait_for_selector("#f-name"); await settle(pg)
+    await pg.click("[data-act=save-do]"); await pg.wait_for_selector("#app.idle [data-act=rec-amp]"); await settle(pg)
+    await pg.click("[data-act=rec-amp]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(700)
+    await js_click(pg, "[data-act=stop]", "#app.result .band-row .tk")
+    a = await anims(pg); seen += a
+    exp = await pg.evaluate(AMP_EXPECT_JS, [0, 1])
+    mid = await pg.evaluate(AMP_READ_JS)
+    tk0 = await pg.evaluate("[...document.querySelectorAll('#app .band-row .tk')].map(t => t.firstChild.textContent)")
+    gate.check(has(a, cls="reg-w", prop="clipPath") and has(a, cls="reg-b", prop="clipPath") and has(a, cls="reg-l", prop="clipPath") and has(a, cls="d", prop="transform") and has(a, cls="tk") and has(a, cls="row-ghost", prop="clipPath"),
+               f"{L} 結果（相手あり）が出た瞬間", "紙白の版（比べる相手）→ 青の版（いま録った音）が刷られ、差のバーが中央から伸び、数字が数える")
+    gate.check(mid["gaps"] == exp["gaps"] and mid["words"] == exp["words"] and len(tk0) == 5 and all(t == "0" for t in tk0),
+               f"{L} 結果（相手あり） 数えている途中", f"本当の文字は最初から最終の値 {exp['gaps']}、重ねた札は 0 から", f"{mid} {tk0}")
+    await frames(pg, "amp_result_ref", [0, 200, 500, 1000, 1500], shots)
+    await settle(pg)
+    fin = await pg.evaluate(AMP_READ_JS)
+    gate.check(fin["gaps"] == exp["gaps"] and fin["ghosts"] == 0 and fin["pressed"] == [str(i == exp["focus"]).lower() for i in range(5)],
+               f"{L} 結果（相手あり） 終わった後", "数字・選択（いちばん違う帯）が正しく、重ねた物が残らない", str(fin))
+    # 聴く録音のタブ（比べる相手／いま録った音）：下線がすべる
+    await js_click(pg, "[data-act=src-ref]")
+    a = await anims(pg); seen += a
+    gate.check(any(x["kind"] == "CSSTransition" and "src-ind" in x["cls"] and x["props"] == ["transform"] for x in a), f"{L} 聴くタブ", "下線が transform ですべる")
+    await pg.evaluate(THAW_JS); await settle(pg)
+    # 録り直す（3回目：形が同じ音）→ 前の差から数え直し、言葉が変わった行は合図
+    prev = await pg.evaluate(AMP_READ_JS)
+    await pg.click("[data-act=rec-amp]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(700)
+    await js_click(pg, "[data-act=stop]", "#app.result .band-row .tk")
+    a = await anims(pg); seen += a
+    exp2 = await pg.evaluate(AMP_EXPECT_JS, [0, 2])
+    tk0 = await pg.evaluate("[...document.querySelectorAll('#app .band-row')].map(r => { const t = r.querySelector('.tk'); return t ? t.firstChild.textContent : null; })")
+    changed = [i for i in range(5) if exp["words"][i] != exp2["words"][i]]
+    olds = await pg.evaluate("[...document.querySelectorAll('#app .band-row')].map(r => { const o = r.querySelector(':scope > .vw-old'); return o ? o.textContent : null; })")
+    gate.check(tk0 == prev["gaps"], f"{L} 録り直し 数字", f"前の差 {prev['gaps']} から数え始める", str(tk0))
+    gate.check(len(changed) > 0 and all(olds[i] == exp["words"][i] for i in changed) and all(olds[i] is None for i in range(5) if i not in changed),
+               f"{L} 録り直し 言葉", f"言葉が変わった行（{changed}）だけ、前の言葉が抜ける", str(olds))
+    await frames(pg, "amp_rerecord", [0, 400, 900, 1500], shots)
+    await settle(pg)
+    fin = await pg.evaluate(AMP_READ_JS)
+    gate.check(fin["gaps"] == exp2["gaps"] and fin["words"] == exp2["words"] and fin["ghosts"] == 0, f"{L} 録り直し 終わった後", "新しい値と言葉", str(fin))
+    # 比べる相手を選ぶ画面：ページの出入り
+    await js_click(pg, "[data-act=ref-pick]", "#app.pick .item")
+    a = await anims(pg); seen += a
+    gate.check(has(a, cls="page-title", prop="transform") and has(a, cls="item"), f"{L} 比べる相手を選ぶ", "見出しと項目が順に出る")
+    await pg.evaluate(THAW_JS); await settle(pg)
+    gate.check(not bad_props(seen), f"{L} property", "動かしているのは transform・opacity・clip-path だけ", ", ".join(bad_props(seen)[:5]))
+    gate.check(not errors, f"{L} コンソール", "エラーなし", " | ".join(errors[:3]))
+    await ctx.close()
+
+    # 動きを減らす設定：位置・切り抜きの動きはなく、数字は最初から最終の値
+    errs = []
+    ctx, pg = await new_page(browser, w, h, errs, True, base)
+    await pg.goto(base + "index.html?mock=1")
+    await pg.wait_for_selector("#app.idle [data-act=rec-solo]")
+    seen = []
+    await js_click(pg, "[data-act=place-amp]"); seen += await anims(pg)
+    await pg.evaluate(THAW_JS); await settle(pg)
+    await pg.click("[data-act=rec-amp]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(500)
+    await js_click(pg, "[data-act=stop]", "#app.result .band-row"); seen += await anims(pg)
+    tks = await pg.locator(".tk").count()
+    pressed = (await pg.evaluate(AMP_READ_JS))["pressed"]
+    gate.check(tks == 0 and pressed.count("true") == 1, f"{L} 動きを減らす", "結果の数字は最初から最終の値、選択の印も最初から")
+    await pg.evaluate(THAW_JS); await settle(pg)
+    await pg.click("[data-act=ref-this]"); await pg.wait_for_selector("#f-name"); await pg.click("[data-act=save-do]")
+    await pg.wait_for_selector("#app.idle [data-act=rec-amp]"); await settle(pg)
+    await pg.click("[data-act=rec-amp]"); await pg.wait_for_selector("#app.rec"); await pg.wait_for_timeout(500)
+    await js_click(pg, "[data-act=stop]", "#app.result .band-row .vw"); seen += await anims(pg)
+    await pg.evaluate(THAW_JS); await settle(pg)
+    await js_click(pg, "[data-act=src-ref]"); seen += await anims(pg)
+    await pg.evaluate(THAW_JS)
+    moved = [f"{x['cls'] or x['tag']}:{x['props']}" for x in seen if (set(x["props"]) - META) - {"opacity"}]
+    long_ = [f"{x['cls'] or x['tag']}:{x['dur']}" for x in seen if isinstance(x["dur"], (int, float)) and x["dur"] > 150]
+    gate.check(not moved, f"{L} 動きを減らす", "transform・clip-path の動きが走らない（タブの下線も）", ", ".join(moved[:5]))
+    gate.check(not long_, f"{L} 動きを減らす", "opacity の動きは 150ms 以内", ", ".join(long_[:5]))
+    gate.check(not errs, f"{L} 動きを減らす", "コンソールにエラーなし", " | ".join(errs[:3]))
+    await ctx.close()
+
+
 async def main():
     os.makedirs(SHOTS, exist_ok=True)
     for f in os.listdir(SHOTS):
@@ -393,7 +520,7 @@ async def main():
             browser = await p.chromium.launch()
             for w, h in VIEWPORTS:
                 print(f"== {w}x{h}")
-                for fn in (run_motion, run_reduced):
+                for fn in (run_motion, run_reduced, run_amp_motion):
                     try:
                         await fn(gate, browser, base, w, h)
                     except Exception as e:

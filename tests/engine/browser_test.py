@@ -198,6 +198,26 @@ def run_case(browser, port, mode):
     page.click('#stop')
     time.sleep(0.15)
     check(page.evaluate('H.pos()') is None and page.evaluate('window.__audio.active') == 0, 'stop() で止まり、position() は null')
+    # 4c) 聴き比べの音量（アンプの前）：gainDb で下げる／bandGainDb で帯の補う量を決める／bandInfo は play と同じ補う量
+    ev = play_at('{ gainDb: -6 }')
+    lp = page.evaluate('H.eng._lastPlay')
+    check(ev is not None and lp and abs(lp['gain'] - 10 ** (-6 / 20)) < 1e-6 and abs(lp['gainDb'] + 6) < 1e-6, f"gainDb −6 で、全体の音は 0.5 倍で鳴る（gain={lp and round(lp['gain'], 4)}）")
+    info = page.evaluate("H.eng.bandInfo(H.take, 'futosa')")
+    ev = play_at("{ bandId: 'futosa' }")
+    auto = page.evaluate('H.eng._lastPlay')['gain']
+    check(info and abs(info['gain'] - auto) < 1e-9 and info['peak'] > 0, f"bandInfo の補う量は、play の補う量と同じ（{info and round(info['gain'], 3)} / {round(auto, 3)}）")
+    ev = play_at("{ bandId: 'futosa', bandGainDb: 0, gainDb: -3 }")
+    lp = page.evaluate('H.eng._lastPlay')
+    want = min(1.0, 0.89 / info['peak']) * 10 ** (-3 / 20)        # 補わない（1倍。ただし割れない所まで）× gainDb −3
+    check(ev is not None and abs(lp['gain'] - want) < 1e-3, f"bandGainDb 0・gainDb −3 なら、帯の音は補わず（割れない所まで）に −3dB（gain={round(lp['gain'], 4)} / 期待 {round(want, 4)}）")
+    ev = play_at("{ bandId: 'futosa', bandGainDb: 60 }")
+    lp = page.evaluate('H.eng._lastPlay')
+    check(ev is not None and lp['peak'] <= 0.891 + 1e-6, f"bandGainDb を大きくしすぎても割れない（peak={round(lp['peak'], 3)}）")
+    ev = play_at('{ gainDb: 40 }')
+    lp = page.evaluate('H.eng._lastPlay')
+    check(ev is not None and lp['peak'] <= 0.891 + 1e-6 and lp['gain'] >= 1, f"gainDb で上げるときも割れない所まで（peak={round(lp['peak'], 3)}）")
+    page.click('#stop')
+    time.sleep(0.1)
     # 準備中（帯の音を作っている間）に play を呼び直すと、前の分は鳴らない
     page.evaluate("H.next = { bandId: 'dou', offset: 0.5 }; document.getElementById('playat').click(); H.next = { bandId: 'shin', offset: 0.5, loop: { start: 0.5, end: 1.5 } }; document.getElementById('playat').click();")
     ok2 = wait_js(page, "H.plays.length && H.plays[H.plays.length-1].playing && H.plays[H.plays.length-1].bandId === 'shin'", 10)

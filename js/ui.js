@@ -1,17 +1,21 @@
 // ui.js：1画面のまま状態が切り替わる画面。約束は API.md の「画面」の節。
 // 画面に出す数値は analysis.js の計算結果だけ。帯の名前・区切り・判定の言葉も analysis.js から読む。
-import { BANDS, F_MIN, F_MAX, N_POINTS, VERDICT_KANJI, VERDICT_WORD, compareTakes, takeProblem, analyzeTake, LEVELS, MIN_USED_SEC } from './analysis.js';
-import { saveSession, listSessions, getSession, deleteSession, saveTakePcm, loadTakePcm, deleteTakePcm } from './store.js';
+import { BANDS, F_MIN, F_MAX, N_POINTS, VERDICT_KANJI, VERDICT_WORD, compareTakes, takeProblem, analyzeTake, LEVELS, MIN_USED_SEC,
+  compareTone, shapeOf, summarizeTake, takeNotes, TONE_WORD, TONE_KANJI } from './analysis.js';
+import { saveSession, listSessions, getSession, deleteSession, saveTakePcm, loadTakePcm, deleteTakePcm, pendingId, sessionMode } from './store.js';
 import { encodeSession, decodeSession, shareUrl } from './share.js';
 import qrcode from './vendor/qrcode.mjs';
 import * as M from './motion.js';
 
 const VIEW_KEY = 'kyakuseki.view', VENUE_KEY = 'kyakuseki.venue', SHARED_KEY = 'kyakuseki.shared';
-// 保存する前の録音（録りかけ）。読み込み直しや戻る操作で消えないよう、端末の中に一時的に置く
-const PENDING = 'pending', PENDING_MAX_MS = 6 * 60 * 60 * 1000;
+// アンプの前：どちらに置くか（客席／アンプの前）、比べる相手（記録の id）、録りかけのアンプの名前
+const PLACE_KEY = 'kyakuseki.place', AMPREF_KEY = 'kyakuseki.ampRef', AMPNAME_KEY = 'kyakuseki.ampName';
+// 保存する前の録音（録りかけ）。読み込み直しや戻る操作で消えないよう、端末の中に一時的に置く。客席とアンプの前で置き場を分ける
+const PENDING = pendingId('seat'), PENDING_AMP = pendingId('amp'), PENDING_MAX_MS = 6 * 60 * 60 * 1000;
 const PROBLEM_TEXT = {
   silent: '音が入っていませんでした。マイクをふさいでいないか、ほかのアプリがマイクを使っていないか確かめて、もう一度録ってください。',
   quiet: '音がとても小さく、演奏が入っているか分かりませんでした。スマホをステージに近づけるか、少し大きく弾いて、もう一度録ってください。',
+  quietAmp: '音がとても小さく、演奏が入っているか分かりませんでした。アンプの音量を少し上げるか、少し大きく弾いて、もう一度録ってください。',
   short: {
     solo: `ベースを弾いている時間が${MIN_USED_SEC.solo}秒より短かったので、使いませんでした。10秒くらい弾いて録ってください。`,
     band: `演奏している時間が${MIN_USED_SEC.band}秒より短かったので、使いませんでした。1コーラスくらい録ってください。`,
@@ -36,7 +40,18 @@ const NOTE_TEXT = {
   low_unreliable: '低い音がほとんど拾えていません。土台の判定は当てになりません',
   solo_short: '単体で弾いた時間が短く、判定が不確かです。もう少し長く録ると、判定が確かになります',
   band_short: 'バンドで演奏した時間が短く、判定が不確かです。もう少し長く録ると、判定が確かになります',
+  // アンプの前（ref＝比べる相手、cur＝いま録った音）
+  ref_quiet: '比べる相手の音がとても小さいまま使っています。判定は不確かです',
+  cur_quiet: 'いま録った音がとても小さいまま使っています。判定は不確かです',
+  cur_quiet_shape: 'いま録った音がとても小さいまま使っています。形は不確かです',
+  ref_clipped: '比べる相手の録音が割れていました。スピーカーから離して録り直すと、確かになります',
+  cur_clipped: 'いま録った音が割れていました。スピーカーから少し離して録り直すと、確かになります',
+  ref_low: '比べる相手の録音で、低い音がほとんど拾えていません。土台の差は当てになりません',
+  cur_low: '低い音がほとんど拾えていません。土台の差は当てになりません',
+  ref_short: '比べる相手の録音は弾いた時間が短く、差が不確かです',
+  cur_short: '弾いた時間が短く、差が不確かです。もう少し長く録ると、確かになります',
 };
+const AMP_SAME_TRY = '同じ距離のまま、少し大きく弾いて、<br>もう一度録って比べる。';
 const ERROR_TEXT = {
   denied: { lead: 'マイクを使う許可が<br>ありません。', steps: ['アドレス欄の左の印を押す（欄がないときは、スマホの設定でこのアプリのマイクを許可する）', '「マイク」を「許可」にする', 'この画面に戻って「もう一度試す」を押す'] },
   insecure: { lead: 'このページでは<br>マイクを使えません。', steps: ['アドレスの先頭を https:// にして開き直す', 'それでも出るときは、ブラウザーを新しい版にする'] },
@@ -55,6 +70,15 @@ const micKind = (label) => (/usb|headset|external|bluetooth|lightning|irig|shure
 let uid = 0;
 // 見出しの行を1行ずつ包む（行ごとに少しずらして出すため）。改行は <br> のまま
 const lines = (html) => html.split('<br>').map((l) => `<span class="ln">${l}</span>`).join('<br>');
+// 符号つきの dB（＋5、−4、0）。マイナスは全角の幅の「−」
+const signedDb = (g) => { const r = Math.round(g); return r > 0 ? '+' + r : (r < 0 ? '−' + Math.abs(r) : '0'); };
+const isAmpRes = (r) => !!(r && r.mode === 'amp');
+// 差のバー（中央が 0、右が強い・左が弱い。±12dB で端）。見た目のための幅で、画面に数字としては出さない
+const DIFF_FULL_DB = 12, SHAPE_RANGE_DB = 30;
+const diffScale = (d) => Math.max(-1, Math.min(1, d / DIFF_FULL_DB));
+const shapeScale = (rel) => Math.max(0.02, Math.min(1, 1 + rel / SHAPE_RANGE_DB));
+// 比べる相手の呼び名（名前がなければ日付）。見本の音の記録には「・見本の音」を付ける（本物の録音と取り違えないように）
+const refLabel = (ref) => (ref ? (ref.name || `${shortDate(ref.date)}の記録`) + (ref.mock ? '・見本の音' : '') : '');
 
 // 小さな絵（文字ではない）
 const ICON = {
@@ -97,7 +121,11 @@ export function createUI(root, deps) {
     prevComparison: null, enterDelay: 0, cue: null,
     // 聴く：最後に使った鳴らし方（'band'＝選んでいる帯だけ／'all'＝全体）と、いま鳴らしている（準備中を含む）録音
     lastStyle: 'band', nowTake: null,
+    // アンプの前：どちらに置くか／いま録った音（保存前）／アンプの名前／比べる相手（記録）とその録音の控え／知らせの1行／残したあとにすること
+    place: 'seat', ampTake: null, ampName: '', ampRef: null, refPcm: null, info: '', afterSave: null, prevTone: null,
   };
+  try { const p = localStorage.getItem(PLACE_KEY); if (p === 'amp' || p === 'seat') S.place = p; } catch (e) { /* 使えなくても客席のまま */ }
+  function savePlace() { try { localStorage.setItem(PLACE_KEY, S.place); } catch (e) { /* 覚えられなくてもよい */ } }
   try { const v = localStorage.getItem(VIEW_KEY); if (v === 'A' || v === 'B') S.view = v; } catch (e) { /* 使えなくても B のまま */ }
   let offLevel = null, offPlay = null, offLost = null, timeTimer = null, ro = null;
 
@@ -174,6 +202,7 @@ export function createUI(root, deps) {
     try { S.engine && S.engine.close(); } catch (e) { /* 閉じられなくてよい */ }
     S.engine = null; S.mic = null;
     deps.preferMock();
+    if (await ensureEngine()) await loadRef();       // 比べる相手は見本の音の置き場から読み直す
     await startIdle();
   }
 
@@ -229,7 +258,7 @@ export function createUI(root, deps) {
   function onBack() {
     if (S.mode === 'rec') { syncHistory('rec'); return; }                 // 録音中は、戻るでは抜けない（止めるボタンで止める）
     if (S.mode === 'save' || S.mode === 'share') { act('back'); return; }
-    if (S.mode === 'list') { act('back'); return; }
+    if (S.mode === 'list' || S.mode === 'pick') { act('back'); return; }
     if (S.mode === 'result') {
       const r = S.res;
       if (r && r.live && !r.saved && !S.backWarned) {
@@ -271,7 +300,8 @@ export function createUI(root, deps) {
     const back = S.stash || (S.res && S.res.live ? S.res : null);
     S.stash = null;
     if (back) {
-      S.res = back; S.sel = defaultSel(back.comparison); S.listenKind = 'band';
+      S.res = back; S.sel = defaultSelOf(back); S.listenKind = listenDefault(back);
+      S.place = isAmpRes(back) ? 'amp' : 'seat'; savePlace();
       S.status = status || (back.saved ? '' : '録った結果に戻りました。まだ記録に残していません。');
       return setMode('result');
     }
@@ -283,11 +313,12 @@ export function createUI(root, deps) {
     const ok = await openMic();
     if (ok && S.mode === 'idle') render();
   }
+  // kind：'solo'・'band'（客席）／'amp'（アンプの前。録音は1本で、engine には 'solo' として頼む）
   async function startTake(kind) {
     if (!(await openMic())) return;
     engStop();
-    S.recKind = kind; S.wave = []; S.clipping = false; S.status = ''; S.held = null;
-    try { S.engine.startTake(kind); } catch (e) { console.warn(e); return; }
+    S.recKind = kind; S.wave = []; S.clipping = false; S.status = ''; S.held = null; S.info = '';
+    try { if (kind === 'amp') S.engine.startTake('solo', { amp: true }); else S.engine.startTake(kind); } catch (e) { console.warn(e); return; }
     // 録るボタンを押した点から、朱が丸く広がる（前の画面の写しを下に置く）
     const o = pressPoint('[data-act=rec-' + kind + ']'), ghost = M.snapshot(root);
     setMode('rec');
@@ -298,11 +329,13 @@ export function createUI(root, deps) {
   let stopping = false;
   async function stopTake(auto = false) {
     if (stopping || S.mode !== 'rec') return; stopping = true;
+    const wasAmp = S.recKind === 'amp';
     clearInterval(timeTimer); timeTimer = null;
     const btn = root.querySelector('[data-act=stop]');
     if (btn) { btn.disabled = true; const t = btn.querySelector('span'); if (t) M.swapIn(t); if (t) t.textContent = '計算しています'; }   // 長い録音は計算に数秒かかる
     try {
       const take = await S.engine.stopTake();
+      if (wasAmp) take.place = 'amp';
       // 朱が止めるボタンへ引いてから、次の画面の動きを始める（録音中の画面の写しを上に置く）
       const o = pressPoint('[data-act=stop]'), ghost = M.snapshot(root);
       S.enterDelay = ghost ? Math.round(M.ms('recede') * 0.8) : 0;
@@ -310,17 +343,18 @@ export function createUI(root, deps) {
       S.clipping = false;
       const bad = takeProblem(take.analysis, take.kind);
       if (bad) {               // 比べる材料にならない録音は受け取らない（判定を出さない）
-        S.status = bad === 'short' ? PROBLEM_TEXT.short[take.kind === 'band' ? 'band' : 'solo'] : PROBLEM_TEXT[bad];
+        S.status = bad === 'short' ? PROBLEM_TEXT.short[take.kind === 'band' ? 'band' : 'solo'] : PROBLEM_TEXT[bad === 'quiet' && wasAmp ? 'quietAmp' : bad];
         S.held = bad === 'quiet' ? take : null;   // とても小さいだけなら、使う人が「このまま使う」を選べる
         S.heldText = S.status;
         setMode(S.res ? 'result' : 'idle');      // 録り直しがだめだったときは、前の結果のまま
         leave(); return;
       }
-      acceptTake(take, auto);
+      await acceptTake(take, auto);
       leave();
     } finally { stopping = false; S.enterDelay = 0; }
   }
   function acceptTake(take, auto) {
+    if (take.place === 'amp') return acceptAmpTake(take, auto);
     {
       stopPlayback();
       S.held = null;
@@ -372,6 +406,120 @@ export function createUI(root, deps) {
       return true;
     } catch (e) { return false; }
   }
+  // ---- アンプの前：録りかけ・比べる相手・結果 ----
+  function syncPendingAmp() {
+    if (S.isMock) return;        // 見本の音は置かない
+    const t = S.ampTake;
+    if (!t) { deleteTakePcm(PENDING_AMP, 'solo').catch(() => {}); return; }
+    saveTakePcm(PENDING_AMP, 'solo', t.sampleRate, t.pcm).catch(() => {});
+    try { localStorage.setItem(AMPNAME_KEY, S.ampName || ''); } catch (e) { /* なくてもよい */ }
+  }
+  function clearPendingAmp() {
+    if (S.isMock) return;
+    deleteTakePcm(PENDING_AMP, 'solo').catch(() => {});
+    try { localStorage.removeItem(AMPNAME_KEY); } catch (e) { /* なくてもよい */ }
+  }
+  async function restorePendingAmp() {
+    if (S.isMock) return false;
+    try {
+      const a = await loadTakePcm(PENDING_AMP, 'solo');
+      if (!(a && a.pcm && a.pcm.length && Date.now() - (a.savedAt || 0) < PENDING_MAX_MS)) { if (a) clearPendingAmp(); return false; }
+      const t = { kind: 'solo', place: 'amp', sampleRate: a.sampleRate, pcm: a.pcm, analysis: analyzeTake(a.pcm, a.sampleRate) };
+      const pr = takeProblem(t.analysis, 'solo');
+      if (pr === 'silent' || pr === 'short') { clearPendingAmp(); return false; }   // とても小さいだけの録音は、使う人が「このまま使う」を選んだもの
+      S.ampTake = t;
+      try { S.ampName = localStorage.getItem(AMPNAME_KEY) || ''; } catch (e) { /* なくてもよい */ }
+      return true;
+    } catch (e) { return false; }
+  }
+  // 比べる相手（アンプの前の記録の id）を端末に覚える。覚え場所は見本の音と本物で分ける（見本の音のときは本物の設定に触らない）
+  const refKey = () => (S.isMock ? AMPREF_KEY + '.mock' : AMPREF_KEY);
+  // 比べる相手の候補になるか：本物のマイクのときは、見本の音の記録を候補にしない
+  const refCandidate = (sess) => !!(sess && sessionMode(sess) === 'amp' && sess.take && (S.isMock || !sess.mock));
+  function setRef(sess) {
+    S.ampRef = refCandidate(sess) ? sess : null;
+    try { if (S.ampRef) localStorage.setItem(refKey(), S.ampRef.id); else localStorage.removeItem(refKey()); } catch (e) { /* なくてもよい */ }
+  }
+  async function loadRef() {
+    let id = null; try { id = localStorage.getItem(refKey()); } catch (e) { id = null; }
+    const sess = id ? await getSession(id) : null;
+    setRef(sess);
+  }
+  // 起動したとき（読み込み直し・持ち帰りのリンクから開いたときも）に、比べる相手と、客席・アンプの前の録りかけを戻す（1か所にまとめる）。
+  // 戻った録った結果は S.res に置く。いま選んでいる置き場所の結果を先にする。→ 'amp' | 'seat'（結果あり）| 'seat-solo'（単体だけ）| null
+  async function restoreLive() {
+    await loadRef();
+    const seatOk = await restorePending(), ampOk = await restorePendingAmp(), seatFull = seatOk && S.solo && S.band;
+    if (ampOk && (S.place === 'amp' || !seatFull)) { S.place = 'amp'; savePlace(); await buildAmpResult(S.ampTake); return 'amp'; }
+    if (seatFull) { S.place = 'seat'; savePlace(); buildLiveResult(); return 'seat'; }
+    return seatOk ? 'seat-solo' : null;
+  }
+  // 比べる相手の録音（端末にあれば）。記録ごとに1つだけ控える
+  async function refPcmOf(ref) {
+    if (!ref || !ref.id) return null;
+    if (S.refPcm && S.refPcm.id === ref.id) return S.refPcm.take;
+    const p = await loadTakePcm(ref.id, 'solo');
+    const take = p ? { kind: 'solo', sampleRate: p.sampleRate, pcm: p.pcm } : null;
+    S.refPcm = { id: ref.id, take };
+    return take;
+  }
+  // いま録った音（take）と、いまの比べる相手から結果を作る。録り直した結果・比べる相手を変えた結果は、いつも新しい記録
+  async function buildAmpResult(take) {
+    const ref = S.ampRef;
+    const refCopy = ref ? { id: ref.id, name: ref.name || '', date: ref.date || '', mock: !!ref.mock, ...ref.take } : null;
+    const cur = summarizeTake(take.analysis);
+    const tone = refCopy ? compareTone(refCopy, cur) : null;
+    const refTake = refCopy ? await refPcmOf(refCopy) : null;
+    stopPlayback();
+    S.prevTone = isAmpRes(S.res) && S.res.live && S.res.tone && tone ? S.res.tone : null;
+    S.res = {
+      mode: 'amp', live: true, id: null, name: S.ampName, date: today(), memo: '', mock: S.isMock,
+      mic: S.mic ? S.mic.kind : 'builtin', createdAt: Date.now(),
+      take: cur, seconds: take.analysis.duration, ref: refCopy, tone, shape: shapeOf(cur),
+      takes: { cur: take, ref: refTake }, source: 'live', saved: false,
+    };
+    S.sel = defaultSelOf(S.res); S.listenKind = 'cur';
+  }
+  async function acceptAmpTake(take, auto) {
+    stopPlayback();
+    S.held = null; S.info = '';
+    S.ampTake = take; S.place = 'amp'; savePlace();
+    syncPendingAmp();
+    await buildAmpResult(take);
+    S.enter = true; S.status = auto ? '2分たったので、自動で止めました。' : '';
+    setMode('result');
+  }
+  function ampSessionOf(r) {
+    return { id: r.id || undefined, mode: 'amp', name: r.name || '', date: r.date || today(), createdAt: r.createdAt || Date.now(), mic: r.mic || 'builtin',
+      memo: r.memo || '', mock: !!r.mock, take: r.take, seconds: r.seconds || 0, ref: r.ref || null, tone: r.tone || null };
+  }
+  // 比べる相手にして、置く前の画面へ（保存していない録った結果があれば、そこへ戻る）
+  async function useAsRef(id) {
+    const sess = await getSession(id); if (!refCandidate(sess)) return;
+    setRef(sess);
+    const msg = `比べる相手：${refLabel(sess)}。別のアンプで、またはつまみを変えて録ると、違いが出ます。`;
+    stopPlayback();
+    if (S.res && S.res.live && isAmpRes(S.res)) S.ampTake = null;      // 残してあるので、録りかけは片づけてよい
+    S.res = null;
+    // 取っておいた録った結果：まだ残していなければ、そこへ戻る（失わないように）。残してあれば片づけて、アンプの前の置く前へ
+    if (S.stash && !S.stash.saved) return closeToBase(msg);
+    if (S.stash) { if (isAmpRes(S.stash)) S.ampTake = null; else { S.solo = null; S.band = null; } S.stash = null; }
+    S.place = 'amp'; savePlace(); S.info = msg;
+    return startIdle();
+  }
+  // 結果の帯（客席は判定、アンプの前は差か形）と、選んでいる帯
+  function bandsOf(r) { return isAmpRes(r) ? (r.tone ? r.tone.bands : r.shape) : r.comparison.bands; }
+  function selBand(r) { return bandsOf(r)[S.sel]; }
+  function defaultSelOf(r) {
+    if (!isAmpRes(r)) return defaultSel(r.comparison);
+    if (r.tone) {
+      if (r.tone.focus !== null && r.tone.focus !== undefined) return r.tone.focus;
+      let m = 0; r.tone.bands.forEach((b, i) => { if (Math.abs(b.diffDb) > Math.abs(r.tone.bands[m].diffDb)) m = i; }); return m;
+    }
+    let m = 0; r.shape.forEach((b, i) => { if (b.relDb > r.shape[m].relDb) m = i; }); return m;
+  }
+  const listenDefault = (r) => (isAmpRes(r) ? 'cur' : 'band');
+
   function buildLiveResult() {
     const comparison = compareTakes(S.solo.analysis, S.band.analysis);
     // 録り直したときは、前の結果の値から新しい値へ数字とバーを動かす（作り直す前に取っておく）
@@ -392,7 +540,7 @@ export function createUI(root, deps) {
     let best = 0; cmp.bands.forEach((b, i) => { if (b.gapDb > cmp.bands[best].gapDb) best = i; }); return best;
   }
   function sessionOf(res) {
-    return { id: res.id || undefined, venue: res.venue || '', date: res.date || today(), createdAt: res.createdAt || Date.now(), mic: res.mic || 'builtin',
+    return { id: res.id || undefined, mode: 'seat', venue: res.venue || '', date: res.date || today(), createdAt: res.createdAt || Date.now(), mic: res.mic || 'builtin',
       comparison: res.comparison, soloSpectrum: Array.from(res.soloSpectrum || []), bandSpectrum: Array.from(res.bandSpectrum || []),
       soloSeconds: res.soloSeconds || 0, bandSeconds: res.bandSeconds || 0, memo: res.memo || '', mock: !!res.mock };
   }
@@ -400,12 +548,24 @@ export function createUI(root, deps) {
     stopPlayback();
     if (S.res && S.res.live) S.stash = S.res;       // 録った結果（保存前でも）は取っておき、閉じたら戻す
     if (source !== 'shared') rememberShared(null);
-    S.res = { ...sess, live: false, source, saved: source === 'list', takes: null };
-    S.sel = defaultSel(sess.comparison); S.listenKind = 'band'; S.status = '';
-    if (source === 'list' && sess.id) {
-      const [a, b] = await Promise.all([loadTakePcm(sess.id, 'solo'), loadTakePcm(sess.id, 'band')]);
-      if (a && b) S.res.takes = { solo: { kind: 'solo', sampleRate: a.sampleRate, pcm: a.pcm }, band: { kind: 'band', sampleRate: b.sampleRate, pcm: b.pcm } };
+    const toTk = (x) => (x ? { kind: 'solo', sampleRate: x.sampleRate, pcm: x.pcm } : null);
+    if (sessionMode(sess) === 'amp') {
+      // アンプの前の記録：比べる相手の写しがあれば、写しから差を出す（元の記録を消していても見られる）
+      const ref = sess.ref && sess.ref.bandDb ? sess.ref : null;
+      S.res = { ...sess, mode: 'amp', live: false, source, saved: source === 'list', takes: null,
+        ref, tone: ref ? compareTone(ref, sess.take) : null, shape: shapeOf(sess.take) };
+      if (sess.id) {
+        const [a, b] = await Promise.all([loadTakePcm(sess.id, 'solo'), ref && ref.id ? loadTakePcm(ref.id, 'solo') : null]);
+        if (a) S.res.takes = { cur: toTk(a), ref: toTk(b) };
+      }
+    } else {
+      S.res = { ...sess, live: false, source, saved: source === 'list', takes: null };
+      if (source === 'list' && sess.id) {
+        const [a, b] = await Promise.all([loadTakePcm(sess.id, 'solo'), loadTakePcm(sess.id, 'band')]);
+        if (a && b) S.res.takes = { solo: { kind: 'solo', sampleRate: a.sampleRate, pcm: a.pcm }, band: { kind: 'band', sampleRate: b.sampleRate, pcm: b.pcm } };
+      }
     }
+    S.sel = defaultSelOf(S.res); S.listenKind = listenDefault(S.res); S.status = '';
     S.enter = true; setMode('result');
   }
   async function openShared(code) {
@@ -422,10 +582,15 @@ export function createUI(root, deps) {
   }
 
   // ---- 描画 ----
+  // 見出しの帯の名前：アンプの前の結果・記録、またはアンプの前に置いているときは「アンプ前チェック」
+  function brandName() {
+    const r = S.res, inRes = (S.mode === 'result' || S.mode === 'save' || S.mode === 'share') && r;
+    return (inRes ? isAmpRes(r) : S.place === 'amp') ? 'アンプ前チェック' : '客席チェック';
+  }
   function headerSub(l2) {
-    const r = S.res;
-    const venue = (S.mode === 'result' || S.mode === 'save' || S.mode === 'share') && r ? r.venue : S.venue;
-    const date = (S.mode === 'result' || S.mode === 'save' || S.mode === 'share') && r ? shortDate(r.date) : shortDate(today());
+    const r = S.res, inRes = (S.mode === 'result' || S.mode === 'save' || S.mode === 'share') && r;
+    const venue = inRes ? (isAmpRes(r) ? r.name : r.venue) : (S.place === 'amp' ? S.ampName : S.venue);
+    const date = inRes ? shortDate(r.date) : shortDate(today());
     const v = venue && venue.length > 16 ? venue.slice(0, 16) + '…' : venue;
     const l1 = S.mode === 'list' ? `${S.items.length}件` : [v || '', date].filter(Boolean).join(' ');
     return `<div class="hd-sub"><span>${esc(l1)}</span><span>${esc(l2)}</span></div>`;
@@ -436,7 +601,7 @@ export function createUI(root, deps) {
   function render() {
     if (ro) { ro.disconnect(); ro = null; }
     root.className = S.mode === 'rec' ? 'rec' + (S.clipping ? ' clipping' : '') : S.mode;
-    const fn = { boot: renderBoot, idle: renderIdle, rec: renderRec, result: renderResult, list: renderList, save: renderSave, share: renderShare, error: renderError }[S.mode];
+    const fn = { boot: renderBoot, idle: renderIdle, rec: renderRec, result: renderResult, list: renderList, pick: renderPick, save: renderSave, share: renderShare, error: renderError }[S.mode];
     root.innerHTML = fn();
     const modeChanged = lastMode !== S.mode; lastMode = S.mode;
     afterRender();
@@ -450,13 +615,46 @@ export function createUI(root, deps) {
     if (b) { const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }
     return { x: innerWidth / 2, y: innerHeight * 0.8 };
   }
-  function renderBoot() { return `<header class="hd"><div class="brand">客席チェック</div>${headerSub('準備しています')}</header>`; }
+  function renderBoot() { return `<header class="hd"><div class="brand">${brandName()}</div>${headerSub('準備しています')}</header>`; }
+  // 置く前の画面の上の切り替え（客席／アンプの前）。見た目と下線の動きは、聴く録音のタブと同じ
+  function placeTabs() {
+    const one = (k, label) => `<button type="button" class="src-tab place-tab" aria-pressed="${S.place === k}" data-act="place-${k}"><span>${label}</span></button>`;
+    return `<div class="src-tabs place-tabs" role="group" aria-label="スマホを置く場所" data-on="${S.place}">${one('seat', '客席')}${one('amp', 'アンプの前')}<i class="src-ind" aria-hidden="true"></i></div>`;
+  }
+  function micLabelText() { return S.mic ? (S.isMock ? 'マイク：使っていない（見本）' : (S.mic.kind === 'external' ? 'マイク：外付け' : 'マイク：内蔵')) : 'マイク：準備中'; }
+  function liveHtml() {
+    return `<section class="live" aria-label="いま聞こえている音">
+  <div class="live-hd"><span>いま聞こえている音</span><span class="mic">${esc(micLabelText())}</span></div>
+  <div class="graph-box" data-graph="live"><p class="live-wait" data-live-wait${micWaiting() ? '' : ' hidden'}>画面にふれると、<br>いまの音がここに出る</p></div>
+  <div class="meter-row"><span>音量</span>${meterHtml()}<span class="meter-word" data-meter-word>—</span></div>
+  ${S.agcOn ? '<p class="note agc">自動の音量調整が切れていません。判定がずれることがあります</p>' : ''}
+</section>`;
+  }
+  // アンプの前・置く前の画面
+  function renderIdleAmp() {
+    const ref = S.ampRef;
+    const refText = ref ? `<span class="ref-name">${esc(refLabel(ref))}</span>${ref.name ? `<span class="num">${esc(shortDate(ref.date))}</span>` : ''}` : '<span class="ref-name">なし</span>';
+    return `
+<header class="hd"><div class="brand">アンプ前チェック</div>${headerSub(mockLine('録音は端末の中だけに残る'))}<button type="button" class="hd-btn" data-act="list">記録</button></header>
+${placeTabs()}
+<h1 class="lead">${lines('アンプの前に<br>置いて、録る。')}</h1>
+${S.info ? `<p class="info phrase" role="status">${esc(S.info)}</p>` : ''}
+${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status === S.heldText ? '<button type="button" class="btn-line held" data-act="use-held">このまま使う（判定は不確か）</button>' : ''}
+<label class="venue wide"><span>アンプの名前</span><input class="field" id="amp-name" type="text" inputmode="text" enterkeyhint="done" autocomplete="off" maxlength="40" placeholder="例：スタジオのアンプ" value="${esc(S.ampName)}"></label>
+${liveHtml()}
+<div class="ref-row" data-ref-row><span class="ref-k">比べる相手</span><span class="ref-v">${refText}</span><button type="button" class="btn-line" data-act="ref-pick">${ref ? '変える' : '選ぶ'}</button></div>
+<ol class="steps"><li class="step one"><div class="t"><b>ベースだけ弾く</b><span>10秒くらい。低い弦から高い弦まで</span></div></li></ol>
+<div class="foot">
+  <button type="button" class="btn-rec" data-act="rec-amp">${ICON.dot(C.ground)}<span>アンプの音を録る</span></button>
+  <p class="hint phrase">スピーカーの正面、50cmくらいに置く。<br>比べるときは、毎回同じ距離で。</p>
+</div>`;
+  }
 
   function meterHtml(n = 20) { let s = ''; for (let i = 0; i < n; i++) s += '<i></i>'; return `<div class="meter" aria-hidden="true">${s}</div>`; }
 
   function renderIdle() {
+    if (S.place === 'amp') return renderIdleAmp();
     const done = !!S.solo, next = done ? 2 : 1;
-    const micLabel = S.mic ? (S.isMock ? 'マイク：使っていない（見本）' : (S.mic.kind === 'external' ? 'マイク：外付け' : 'マイク：内蔵')) : 'マイク：準備中';
     const st = (k) => {
       const t = k === 'solo' ? S.solo : S.band;
       if (t) return `<div class="s">済み<span class="num">${mmss(t.analysis.duration)}</span></div>`;
@@ -464,15 +662,11 @@ export function createUI(root, deps) {
     };
     return `
 <header class="hd"><div class="brand">客席チェック</div>${headerSub(mockLine('録音は端末の中だけに残る'))}<button type="button" class="hd-btn" data-act="list">記録</button></header>
+${placeTabs()}
 <h1 class="lead">${lines(done ? 'つぎは、<br>バンドで録る。' : '客席に置いて、<br>2回録る。')}</h1>
 ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status === S.heldText ? '<button type="button" class="btn-line held" data-act="use-held">このまま使う（判定は不確か）</button>' : ''}
 <label class="venue"><span>会場名</span><input class="field" id="venue" type="text" inputmode="text" enterkeyhint="done" autocomplete="off" maxlength="40" placeholder="例：リハの会場" value="${esc(S.venue)}"></label>
-<section class="live" aria-label="いま聞こえている音">
-  <div class="live-hd"><span>いま聞こえている音</span><span class="mic">${esc(micLabel)}</span></div>
-  <div class="graph-box" data-graph="live"><p class="live-wait" data-live-wait${micWaiting() ? '' : ' hidden'}>画面にふれると、<br>いまの音がここに出る</p></div>
-  <div class="meter-row"><span>音量</span>${meterHtml()}<span class="meter-word" data-meter-word>—</span></div>
-  ${S.agcOn ? '<p class="note agc">自動の音量調整が切れていません。判定がずれることがあります</p>' : ''}
-</section>
+${liveHtml()}
 <ol class="steps">
   <li class="step${S.solo ? ' done' : ''}"><div class="n">1</div><div class="t"><b>ベースだけ弾く</b><span>10秒くらい。いつもの音量で</span></div>${st('solo')}</li>
   <li class="step${S.band ? ' done' : ''}"><div class="n">2</div><div class="t"><b>バンドで合わせる</b><span>1コーラスくらい</span></div>${st('band')}</li>
@@ -490,14 +684,14 @@ ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status ==
     return `
 <div class="rec-bg" aria-hidden="true"><svg preserveAspectRatio="none"><defs><pattern id="${pid}" width="24" height="24" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="24" height="24" fill="${C.red}"/><rect width="12" height="24" fill="${C.ground}"/></pattern></defs><rect data-recbg width="100%" height="100%" fill="${S.clipping ? `url(#${pid})` : C.red}" data-pid="${pid}"/></svg></div>
 <header class="hd blk"><div class="brand">${S.clipping ? '音割れ' : '録音中'}</div>${headerSub(mockLine('画面はつけたまま'))}</header>
-<div class="rec-what blk"><span class="num">${k === 'band' ? 2 : 1}</span><span>${k === 'band' ? 'バンド全体' : 'ベース単体'}</span></div>
+<div class="rec-what blk">${k === 'amp' ? '<span>アンプの音</span>' : `<span class="num">${k === 'band' ? 2 : 1}</span><span>${k === 'band' ? 'バンド全体' : 'ベース単体'}</span>`}</div>
 <div class="rec-time blk"><svg viewBox="0 0 358 200" preserveAspectRatio="xMinYMid meet" role="img" aria-label="録音している秒数"><text data-time x="-4" y="190" textLength="346" lengthAdjust="spacingAndGlyphs" font-family="${NUMF}" font-weight="900" font-size="216" fill="${C.ground}">0:00</text></svg></div>
 <div class="meter-row blk"><span>音量</span>${meterHtml()}<span class="meter-word" data-meter-word>—</span></div>
 <div class="wave blk" aria-hidden="true" data-wave></div>
 <div class="clip-row blk"><svg class="icon" width="56" height="24" viewBox="0 0 56 24" aria-hidden="true"><defs><pattern id="${lid}" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="12" height="12" fill="${C.red}"/><rect width="6" height="12" fill="${C.ground}"/></pattern></defs><rect width="56" height="24" fill="url(#${lid})"/><rect x="1" y="1" width="54" height="22" fill="none" stroke="${C.ground}" stroke-width="2"/></svg><span data-clip-text>${clipText}</span></div>
 <div class="foot blk" style="margin-top:auto">
   <button type="button" class="btn-stop" data-act="stop">${ICON.stop(20)}<span>止める</span></button>
-  <p class="hint">${k === 'band' || (S.res && S.res.live) || S.band ? '止めると、結果が出る。' : '止めると、2回目の準備に戻る。'}</p>
+  <p class="hint">${k === 'amp' || k === 'band' || (S.res && S.res.live) || S.band ? '止めると、結果が出る。' : '止めると、2回目の準備に戻る。'}</p>
 </div>`;
   }
 
@@ -531,18 +725,20 @@ ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status ==
     return `<div class="src-tabs" role="group" aria-label="${playable ? '聴く録音を選ぶ' : '色の見方'}"${playable ? ` data-on="${S.listenKind}"` : ''}>${one('solo')}${one('band')}${playable ? '<i class="src-ind" aria-hidden="true"></i>' : ''}</div>`;
   }
   function listenHtml(r) {
-    if (!r.takes) {
+    if (!r.takes || (isAmpRes(r) && !r.takes.cur)) {
       const why = r.source === 'shared' ? '持ち帰った記録には録音が入っていないため、ここでは聴けません。' : 'この記録には録音が残っていないため、聴けません。';
       return `<p class="no-audio">${why}</p>`;
     }
     const L = listenState(r);
-    return `${scrubHtml()}<div class="listen" data-listen data-playing="${esc(playingAttr())}">
+    // アンプの前：比べる相手の録音がこの端末にないときは、いま録った音だけ聴ける
+    const noRef = isAmpRes(r) && r.tone && !r.takes.ref ? '<p class="no-audio" data-no-ref>比べる相手の録音は、この端末にありません。聴けるのは、いま録った音だけです。</p>' : '';
+    return `${noRef}${scrubHtml()}<div class="listen" data-listen data-playing="${esc(playingAttr())}" data-kind="${esc(S.listenKind)}" data-gain-db="" data-band-gain-db="">
   <button type="button" class="btn-paper" data-act="play-band">${L.bandInner}</button>
   <button type="button" class="btn-outline" data-act="play-all">${L.allInner}</button>
 </div>`;
   }
   function listenState(r) {
-    const b = r.comparison.bands[S.sel], p = S.playing, w = S.playWait;
+    const b = selBand(r), p = S.playing, w = S.playWait;
     const bandPlaying = !!(p.playing && p.bandId === b.id), allPlaying = !!(p.playing && !p.bandId);
     // 押してから鳴るまで（帯の音を作っている間）は「準備しています」
     const bandWait = !bandPlaying && !!w && w.bandId === b.id, allWait = !allPlaying && !!w && !w.bandId;
@@ -554,7 +750,31 @@ ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status ==
   function noteHtml(cmp) {
     return (cmp.notes || []).filter((k) => NOTE_TEXT[k]).slice(0, 2).map((n) => `<p class="note" data-note="${n}">${NOTE_TEXT[n]}</p>`).join('');
   }
+  function statusRowHtml(r) {
+    return S.status ? `<div class="status-row"><p class="status" role="status">${esc(S.status)}</p>${S.held && S.status === S.heldText ? '<button type="button" class="btn-line" data-act="use-held">このまま使う</button>' : (S.mode === 'result' && r.saved ? '<button type="button" class="btn-line" data-act="list">一覧を見る</button>' : '')}</div>` : '';
+  }
+  // アンプの前の結果の下のボタン（「家へ持ち帰る」は付けない）
+  function footAmpHtml(r) {
+    const dot = ICON.dot(C.red);
+    const save = `<button type="button" class="btn-line" data-act="save">${ICON.save}<span>${r.saved ? '記録を直す' : '記録に残す'}</span></button>`;
+    const rec = `<button type="button" class="btn-line" data-act="rec-amp">${dot}<span>録り直す</span></button>`;
+    let rows;
+    if (r.live && !r.tone) rows = `<button type="button" class="btn-line" data-act="ref-this"><span>この音を、比べる相手にする</span></button><div class="row2">${rec}${save}</div>`;
+    else if (r.live) rows = `<div class="row2">${rec}<button type="button" class="btn-line" data-act="ref-pick"><span>比べる相手を変える</span></button></div>${save}`;
+    else {
+      const isRef = !!(S.ampRef && r.id && S.ampRef.id === r.id);
+      const back = S.stash ? '<button type="button" class="btn-line" data-act="new"><span>録った結果に戻る</span></button>' : `<button type="button" class="btn-line" data-act="new">${dot}<span>新しく録る</span></button>`;
+      // 本物のマイクのときは、見本の音の記録を比べる相手にできない
+      const refBtn = isRef ? '<button type="button" class="btn-line" data-act="ref-none"><span>比べる相手から外す</span></button>'
+        : (refCandidate(r) ? '<button type="button" class="btn-line" data-act="ref-this"><span>比べる相手にする</span></button>' : '');
+      rows = `<div class="row2">${back}${refBtn}</div>${save}`;
+    }
+    return `<div class="foot2">${rows}
+  ${statusRowHtml(r)}
+</div>`;
+  }
   function footHtml(r) {
+    if (isAmpRes(r)) return footAmpHtml(r);
     const saveLabel = r.saved ? '記録を直す' : (r.source === 'shared' ? 'この端末に残す' : '記録に残す');
     const top = r.live
       ? `<div class="row2"><button type="button" class="btn-line" data-act="rec-solo">${ICON.dot(C.red)}<span>単体を録り直す</span></button><button type="button" class="btn-line" data-act="rec-band">${ICON.dot(C.red)}<span>バンドを録り直す</span></button></div>`
@@ -562,17 +782,84 @@ ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status ==
         : `<button type="button" class="btn-line" data-act="new">${ICON.dot(C.red)}<span>新しく録る</span></button>`);
     return `<div class="foot2">${top}
   <div class="row2"><button type="button" class="btn-line" data-act="save">${ICON.save}<span>${saveLabel}</span></button><button type="button" class="btn-line" data-act="share">${ICON.down}<span>家へ持ち帰る</span></button></div>
-  ${S.status ? `<div class="status-row"><p class="status" role="status">${esc(S.status)}</p>${S.held && S.status === S.heldText ? '<button type="button" class="btn-line" data-act="use-held">このまま使う</button>' : (S.mode === 'result' && r.saved ? '<button type="button" class="btn-line" data-act="list">一覧を見る</button>' : '')}</div>` : ''}
+  ${statusRowHtml(r)}
 </div>`;
   }
   function resultSubLine(r) {
     if (r.source === 'shared') return r.mock ? '持ち帰った見本の記録' : '持ち帰った記録';
     if (r.source === 'list') return r.mock ? '見本の音の記録' : '記録から開いた結果';
+    if (isAmpRes(r)) return S.isMock ? '見本の音の結果' : 'この場で録った音';
     return S.isMock ? '見本の音の結果' : 'この場で録った結果';
   }
+
+  // ---- アンプの前の結果 ----
+  // 見出し・下の文・全体の音量の1行・試す候補
+  function ampLead(r) {
+    const t = r.tone;
+    // 比べる相手がないとき：スマホのマイクのくせも入った形なので「このアンプの音」とは言い切らない
+    const next = { tryLabel: 'つぎ', tryText: 'この音を比べる相手にしてから、<br>別のアンプか、つまみを変えて録る。' };
+    const shapeSub = 'スマホのマイクのくせも入った形です。同じ置き方で録った音どうしを比べると、違いが分かります。';
+    if (!t && takeNotes(r.take, 'cur').includes('cur_quiet')) return { lead: '音が小さく、<br>形は不確か。', sub: shapeSub, ...next };
+    if (!t) return { lead: '録った音の形。', sub: shapeSub, ...next };
+    const who = esc(refLabel(r.ref)), b = t.bands[defaultSelOf(r)], d = Math.round(b.diffDb), hz = `${hzText(b.lo)}–${hzText(b.hi)}Hz`;
+    const lv = Math.round(t.levelDiffDb);
+    const level = lv === 0 ? '全体の音量は、比べる相手とほぼ同じ。' : `全体の音量は、比べる相手より ${Math.abs(lv)}dB ${lv > 0 ? '大きい' : '小さい'}。`;
+    // 見出しの下は1文だけ（何と比べたか）。全体の音量をそろえたことと、全体の音量の差は、帯の行の下の注記へ
+    const diffSub = d === 0 ? `比べる相手（${who}）と、${hz} の差はない。` : `比べる相手（${who}）より、${hz} が ${Math.abs(d)}dB ${d > 0 ? '強い' : '弱い'}。`;
+    if (t.notes.some((n) => /_quiet$/.test(n))) return { lead: '音が小さく、<br>判定は不確か。', sub: diffSub, level, tryLabel: '試す候補', tryText: AMP_SAME_TRY };
+    if (t.focus === null || t.focus === undefined) return { lead: 'どの帯も、<br>同じくらい。', sub: Math.abs(d) === 0 ? `比べる相手（${who}）と比べて、どの帯も差は 0dB。` : `比べる相手（${who}）と比べて、いちばん違う${esc(b.name)}（${hz}）でも ${Math.abs(d)}dB。`, level };
+    return { lead: `${esc(b.name)}が、<br>${TONE_WORD[b.verdict]}。`, sub: diffSub, level, tryLabel: '試す候補',
+      tryText: `アンプのつまみで、この帯を少し${b.verdict === 'more' ? '下げる' : '上げる'}。<br>変えたら、もう一度録って比べる。` };
+  }
+  // 聴く録音のタブ（紙白＝比べる相手、青＝いま録った音）。比べる相手の録音がないときは、色の見方だけ
+  function ampTabs(r) {
+    const playable = !!(r.takes && r.takes.cur && r.takes.ref);
+    const one = (k) => {
+      const on = S.listenKind === k, sec = k === 'ref' ? (r.ref && r.ref.duration) || 0 : r.seconds;
+      const inner = `${k === 'ref' ? '<span class="sw solo" aria-hidden="true"></span>' : ICON.blueSwatch()}<span>${k === 'ref' ? '比べる相手' : 'いま録った音'}</span><span class="num">${mmss(sec)}</span>`;
+      return playable ? `<button type="button" class="src-tab" aria-pressed="${on}" data-act="src-${k}">${inner}</button>` : `<div class="src-tab">${inner}</div>`;
+    };
+    return `<div class="src-tabs" role="group" aria-label="${playable ? '聴く録音を選ぶ' : '色の見方'}"${playable ? ` data-on="${S.listenKind}"` : ''}>${one('ref')}${one('cur')}${playable ? '<i class="src-ind" aria-hidden="true"></i>' : ''}</div>`;
+  }
+  function ampRows(r) {
+    if (r.tone) {
+      return r.tone.bands.map((b, i) => `<button type="button" class="band-row" aria-pressed="${i === S.sel}" data-act="sel" data-i="${i}" data-verdict="${b.verdict}">
+  <span class="nm"><b>${esc(b.name)}</b><span class="num">${hzText(b.lo)}–${hzText(b.hi)}</span></span>
+  <span class="dbar" aria-hidden="true"><i class="d" style="transform:scaleX(${diffScale(b.diffDb).toFixed(3)})"></i></span>
+  <span class="gap">${signedDb(b.diffDb)}<small>dB</small></span>
+  <span class="vw${b.verdict === 'same' ? '' : ' strong'}" data-kanji="${TONE_KANJI[b.verdict]}">${TONE_WORD[b.verdict]}</span>
+</button>`).join('');
+    }
+    const top = defaultSelOf(r);
+    return r.shape.map((b, i) => `<button type="button" class="band-row" aria-pressed="${i === S.sel}" data-act="sel" data-i="${i}">
+  <span class="nm"><b>${esc(b.name)}</b><span class="num">${hzText(b.lo)}–${hzText(b.hi)}</span></span>
+  <span class="lvl" aria-hidden="true"><i class="b" style="transform:scaleX(${shapeScale(b.relDb).toFixed(3)})"></i></span>
+  <span class="gap${i === top ? ' top' : ''}">${i === top ? 'いちばん大きい' : `${signedDb(b.relDb)}<small>dB</small>`}</span>
+</button>`).join('');
+  }
+  // 比べる相手がない結果には判定がないので、とても小さい音の注意は「形は不確か」の文にする
+  function ampNotes(r) { return r.tone ? r.tone.notes : takeNotes(r.take, 'cur').map((n) => (n === 'cur_quiet' ? 'cur_quiet_shape' : n)); }
+  function renderResultAmp(r) {
+    const L = ampLead(r);
+    return `<header class="hd"><div class="brand">アンプ前チェック</div>${headerSub(resultSubLine(r))}</header>
+<div class="res-scroll res-amp" data-scroll-y>
+  <h1 class="lead amp-lead" data-fit-lead>${L.lead.split('<br>').map((l) => `<span class="ln">${l}</span>`).join('')}</h1>
+  <p class="lead-sub phrase">${L.sub}</p>
+  ${noteHtml({ notes: ampNotes(r) })}
+  ${L.tryText ? `<div class="try"><b>${L.tryLabel}</b><span class="phrase">${L.tryText}</span></div>` : ''}
+  <div class="graph-box" data-graph="amp"></div>
+  ${r.tone ? ampTabs(r) : ''}
+  <div class="rows ${r.tone ? 'tone' : 'shape'}" role="group" aria-label="帯を選ぶ">${ampRows(r)}</div>
+  ${L.level ? `<p class="small weak phrase amp-note" data-level>全体の音量をそろえて比べています。${L.level}</p>` : ''}
+  <p class="small weak phrase amp-note">${r.tone ? '帯の区切りと「同じくらい」の幅は仮のもの。' : '数字は、いちばん大きい帯から何dB小さいか。'}</p>
+</div>
+${listenHtml(r)}
+${footHtml(r)}`;
+  }
   function renderResult() {
+    if (isAmpRes(S.res)) return renderResultAmp(S.res);
     const r = S.res, cmp = r.comparison, L = leadHtml(cmp);
-    const head = `<header class="hd"><div class="brand">客席チェック</div>${headerSub(resultSubLine(r))}<button type="button" class="hd-btn" data-act="view">${S.view === 'B' ? '図で見る' : '言葉で見る'}</button></header>`;
+    const head = `<header class="hd"><div class="brand">${brandName()}</div>${headerSub(resultSubLine(r))}<button type="button" class="hd-btn" data-act="view">${S.view === 'B' ? '図で見る' : '言葉で見る'}</button></header>`;
     if (S.view === 'B') {
       const rows = cmp.bands.map((b, i) => `<button type="button" class="band-row" aria-pressed="${i === S.sel}" data-act="sel" data-i="${i}" data-verdict="${b.verdict}">
   <span class="nm"><b>${esc(b.name)}</b><span class="num">${hzText(b.lo)}–${hzText(b.hi)}</span></span>
@@ -622,16 +909,26 @@ ${footHtml(r)}`;
     if (v === 'buried') return `<i style="left:0;right:0;background:${C.blue}"></i>`;
     return `<i style="left:0;width:50%;background:${C.paper}"></i><i style="right:0;width:50%;background:${C.blue}"></i>`;
   }
+  // アンプの前の差の札（強・同・弱）。客席の札（前・混・埋）の塗りと取り違えないよう、塗りは使わず字と枠だけ
+  function toneChipsHtml(t) {
+    return `<span class="chips" aria-label="${t.bands.map((b) => b.name + ' ' + TONE_WORD[b.verdict]).join('、')}">${t.bands.map((b) => `<span class="chip tone ${b.verdict}"><span>${TONE_KANJI[b.verdict]}</span></span>`).join('')}</span>`;
+  }
   function renderList() {
     const items = S.items.map((s) => {
-      const title = s.venue || '会場名なし';
-      const sub = [s.mock ? '見本の音' : '', s.date, s.memo].filter(Boolean).join('　');
+      const amp = s.mode === 'amp', isRef = amp && S.ampRef && S.ampRef.id === s.id;
+      const title = amp ? (s.name || '名前なし') : (s.venue || '会場名なし');
+      const sub = (amp ? [isRef ? 'いまの比べる相手' : '', s.mock ? '見本の音' : '', s.date, s.memo]
+        : [s.mock ? '見本の音' : '', s.date, s.memo]).filter(Boolean).join('　');
+      // 比べる相手は自分の行に。長い名前は後ろを「…」で詰める（fitLines）
+      const refLine = amp && s.ref ? `<span class="item-ref" data-fit>比べる相手：${esc(refLabel(s.ref))}</span>` : '';
+      const canTone = amp && s.ref && Array.isArray(s.ref.bandDb) && s.take && Array.isArray(s.take.bandDb);   // 比べる相手の写しが壊れている・古い形のときは、比べずに「形だけ」として出す（一覧を止めない）
+      const chips = amp ? (canTone ? toneChipsHtml(compareTone(s.ref, s.take)) : '<span class="chips-none">形だけ</span>') : chipsHtml(s.comparison);
       const confirm = S.confirmDel === s.id
-        ? `<div class="confirm" role="alert"><p>「${esc(title)}」の記録を消します。元に戻せません。</p><div class="row2"><button type="button" class="btn-danger" data-act="del-yes" data-id="${esc(s.id)}">消す</button><button type="button" class="btn-line" data-act="del-no">やめる</button></div></div>`
+        ? `<div class="confirm" role="alert"><p>「${esc(title)}」の記録を消します。元に戻せません。${isRef ? 'いまの比べる相手なので、比べる相手なしになります。' : ''}</p><div class="row2"><button type="button" class="btn-danger" data-act="del-yes" data-id="${esc(s.id)}">消す</button><button type="button" class="btn-line" data-act="del-no">やめる</button></div></div>`
         : `<div class="row2"><button type="button" class="btn-line" data-act="open" data-id="${esc(s.id)}">開く</button><button type="button" class="btn-line" data-act="del" data-id="${esc(s.id)}">消す</button></div>`;
-      return `<li class="item"><div class="item-top"><div class="item-main"><b>${esc(title)}</b><span>${esc(sub)}</span></div>${chipsHtml(s.comparison)}</div>${confirm}</li>`;
+      return `<li class="item${amp ? ' amp' : ''}" data-mode="${amp ? 'amp' : 'seat'}"><div class="item-top"><div class="item-main"><b>${amp ? '<span class="tag-amp">アンプ</span>' : ''}${esc(title)}</b><span>${esc(sub)}</span></div>${chips}</div>${refLine}${confirm}</li>`;
     }).join('');
-    return `<header class="hd"><div class="brand">客席チェック</div>${headerSub('この端末の中だけ')}<button type="button" class="hd-btn" data-act="back">戻る</button></header>
+    return `<header class="hd"><div class="brand">${brandName()}</div>${headerSub('この端末の中だけ')}<button type="button" class="hd-btn" data-act="back">戻る</button></header>
 <div class="page" data-scroll-y>
   <h1 class="page-title">記録の一覧</h1>
   ${S.status ? `<p class="page-text" role="status">${esc(S.status)}</p>` : ''}
@@ -639,9 +936,42 @@ ${footHtml(r)}`;
 </div>`;
   }
 
+  // ---- 比べる相手を選ぶ（アンプの前の記録から） ----
+  function renderPick() {
+    const cur = S.ampRef && S.ampRef.id, fromResult = S.returnTo === 'result' && S.res;
+    const items = S.items.filter((s) => s.mode === 'amp' && refCandidate(s)).map((s) => {
+      const on = s.id === cur, title = s.name || 'アンプの名前なし';
+      const sub = [s.mock ? '見本の音' : '', s.date, s.memo].filter(Boolean).join('　');
+      return `<li class="item" data-id="${esc(s.id)}"><div class="item-top"><div class="item-main"><b>${esc(title)}</b><span>${esc(sub)}</span></div>${on ? '<span class="tag-now">いまの比べる相手</span>' : ''}</div>${on ? '' : `<div class="row2"><button type="button" class="btn-line" data-act="ref-set" data-id="${esc(s.id)}"><span>これと比べる</span></button></div>`}</li>`;
+    }).join('');
+    return `<header class="hd"><div class="brand">アンプ前チェック</div>${headerSub('比べる相手を選ぶ')}<button type="button" class="hd-btn" data-act="back">戻る</button></header>
+<div class="page" data-scroll-y>
+  <h1 class="page-title">比べる相手を選ぶ</h1>
+  <p class="page-text weak phrase">アンプの前で録って残した記録から選びます。同じスマホ・同じ距離で録った物どうしを比べます。</p>
+  ${items ? `<ul class="items">${items}</ul>` : `<p class="page-text">アンプの前の記録は、まだありません。</p><p class="page-text"><b>まず1回録って、記録に残す。</b></p><div class="form"><button type="button" class="btn-line" data-act="back"><span>${fromResult ? '戻る' : '戻って録る'}</span></button></div>`}
+  ${cur ? '<div class="form"><button type="button" class="btn-line" data-act="ref-none"><span>比べる相手なしにする</span></button></div>' : ''}
+</div>`;
+  }
+
   // ---- 記録に残す ----
+  function renderSaveAmp(r) {
+    const ref = S.afterSave === 'ref';
+    return `<header class="hd"><div class="brand">アンプ前チェック</div>${headerSub('記録に残す')}<button type="button" class="hd-btn" data-act="back">やめる</button></header>
+<div class="page" data-scroll-y>
+  <h1 class="page-title">記録に残す</h1>
+  <p class="page-text weak">この端末の中だけに残ります。${r.takes && r.takes.cur ? '録音も一緒に残すので、あとで聴けます。' : ''}</p>
+  ${ref ? '<p class="page-text">残すと、この音が比べる相手になります。</p>' : ''}
+  <div class="form">
+    <label>アンプの名前（なくてもよい）<input class="field" id="f-name" type="text" autocomplete="off" maxlength="40" placeholder="例：スタジオのアンプ" value="${esc(r.name || S.ampName)}"></label>
+    <label>日付<input class="field" id="f-date" type="date" value="${esc(r.date || today())}"></label>
+    <label>メモ<textarea class="field" id="f-memo" maxlength="200" placeholder="例：BASS を2つ上げた後">${esc(r.memo || '')}</textarea></label>
+    <button type="button" class="btn-paper" data-act="save-do">${ICON.save}<span>${ref ? '残して、比べる相手にする' : '保存する'}</span></button>
+  </div>
+</div>`;
+  }
   function renderSave() {
     const r = S.res;
+    if (isAmpRes(r)) return renderSaveAmp(r);
     return `<header class="hd"><div class="brand">客席チェック</div>${headerSub('記録に残す')}<button type="button" class="hd-btn" data-act="back">やめる</button></header>
 <div class="page" data-scroll-y>
   <h1 class="page-title">記録に残す</h1>
@@ -692,29 +1022,64 @@ ${footHtml(r)}`;
 
   // ---- 描いた後：図・カード・入力 ----
   // 選んでいる帯の行が、送れる範囲の外に隠れていたら、見える所まで送る（小さい画面で、注目する行が見えるように）
-  function revealSel() {
+  function revealSel(smooth = false, el = null) {
     const box = root.querySelector('.res-scroll'); if (!box) return;
-    const el = box.querySelector('.band-row[aria-pressed="true"]'); if (!el) return;
+    el = el || box.querySelector('.band-row[aria-pressed="true"]'); if (!el) return;
     const b = box.getBoundingClientRect(), r = el.getBoundingClientRect();
-    if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 4;
-    else if (r.top < b.top) box.scrollTop -= b.top - r.top + 4;
+    let dy = 0;
+    if (r.bottom > b.bottom) dy = r.bottom - b.bottom + 4;
+    else if (r.top < b.top) dy = -(b.top - r.top + 4);
+    if (!dy) return;
+    // 送る量は最小限。結果が出た瞬間の合図に合わせるときは、なめらかに（動きを減らす設定では、すぐに）
+    if (smooth && !M.reduced() && typeof box.scrollTo === 'function') box.scrollTo({ top: box.scrollTop + dy, behavior: 'smooth' });
+    else box.scrollTop += dy;
+  }
+  // 見出しの帯の小さな2行は、それぞれ1行に収める。収まらなければ後ろを「…」で詰める（アンプの名前・会場名が長いとき、狭い画面で）
+  function fitHeader() {
+    fitLead();
+    root.querySelectorAll('.hd-sub > span, [data-fit]').forEach((el) => {
+      const full = el.dataset.full ?? el.textContent;
+      el.dataset.full = full; el.textContent = full; el.removeAttribute('title');
+      let t = full;
+      while (t.length > 1 && el.scrollHeight > el.clientHeight + 1) { t = t.slice(0, -1); el.textContent = t.replace(/\s+$/, '') + '…'; }
+      if (t !== full) el.title = full;
+    });
+  }
+  // アンプの前の見出し：「胴が、」「強い。」は折れない固まり。1行に収まれば1行、収まらなければ「、」の後ろで折る（折れた所に改行を置く）
+  function fitLead() {
+    root.querySelectorAll('[data-fit-lead]').forEach((h) => {
+      h.querySelectorAll('br').forEach((b) => b.remove());
+      const ln = [...h.querySelectorAll('.ln')];
+      for (let i = 1; i < ln.length; i++) if (ln[i].offsetTop > ln[i - 1].offsetTop + 2) ln[i].before(document.createElement('br'));
+    });
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', fitHeader);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitHeader).catch(() => {});
   }
   function afterRender() {
+    fitHeader();
     const boxes = root.querySelectorAll('[data-graph]');
     if (boxes.length && typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => drawGraphs());
       boxes.forEach((b) => ro.observe(b));
     }
     drawGraphs();
-    if (S.mode === 'idle') { drawMeter(); drawWait(); const v = root.querySelector('#venue'); if (v) v.addEventListener('input', () => { S.venue = v.value; }); }
+    if (S.mode === 'idle') {
+      drawMeter(); drawWait();
+      const v = root.querySelector('#venue'); if (v) v.addEventListener('input', () => { S.venue = v.value; });
+      const n = root.querySelector('#amp-name'); if (n) n.addEventListener('input', () => { S.ampName = n.value; });
+    }
     if (S.mode === 'rec') { drawTime(); drawMeter(); drawWave(); }
-    if (S.mode === 'result') revealSel();
+    // 選んでいる帯の行が隠れていたら送る。アンプの前の結果が出た瞬間は、見出しを読む時間のあと、いちばん違う帯の合図に合わせて送る（playEnterAmp）
+    if (S.mode === 'result' && !(isAmpRes(S.res) && S.enter)) revealSel();
     if (S.mode === 'result') { updateListen(true); drawScrubState(); }
   }
   function drawGraphs() {
     root.querySelectorAll('[data-graph]').forEach((box) => {
       const kind = box.dataset.graph;
       if (kind === 'live') drawLive(box);
+      else if (kind === 'amp') drawAmp(box);
       else drawOverlay(box, kind === 'overlay-a');
     });
   }
@@ -766,9 +1131,33 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     if (big) drawCards(W);
     if (S.playing.playing && S.playing.bandId) breathe(true);
   }
+  // アンプの前の図。比べる相手があれば重ね刷り（紙白＝比べる相手、青＝いま録った音。いま録った音は全体の音量をそろえて描く）。
+  // なければ青の1色（いま録った音の形だけ）
+  function drawAmp(box) {
+    const r = S.res; if (!r || !r.take) return;
+    const W = Math.round(box.clientWidth), H = Math.round(box.clientHeight); if (!W || !H) return;
+    if (box._res === r && box.dataset.size === W + 'x' + H && box.querySelector('svg')) return;
+    box._res = r; box.dataset.size = W + 'x' + H; box.dataset.w = W;
+    const id = ++uid, hid = 'h' + id, gid = 'g' + id;
+    const shift = r.tone ? r.tone.levelDiffDb : 0;
+    const curSp = Array.from(r.take.spectrum || [], (v) => v - shift), refSp = r.tone && r.ref ? r.ref.spectrum : null;
+    const top = topOf(curSp, refSp);
+    const cp = linePoints(curSp, W, top, H), rp = refSp ? linePoints(refSp, W, top, H) : null;
+    const area = (pts) => 'M' + pts.join(' L') + ` L${W} ${H} L0 ${H} Z`;
+    const b = selBand(r);
+    const sel = [b.lo, b.hi].map((f, k) => `<path data-sel-line="${k}" d="M0 0 V${H}" stroke="#FFFFFF" stroke-width="1.5" stroke-dasharray="5 4" style="mix-blend-mode:difference;transform:translateX(${xOf(f, W).toFixed(1)}px)"/>`).join('');
+    const label = rp ? '比べる相手（紙白）と、いま録った音（青）の重ね刷り。全体の音量をそろえて描いている' : 'いま録った音の、高さごとの大きさ';
+    box.querySelectorAll('svg').forEach((x) => x.remove());
+    box.insertAdjacentHTML('afterbegin', `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}"><defs><pattern id="${hid}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="${C.blueDeep}"/><rect width="2" height="6" fill="${C.blue}"/></pattern><pattern id="${gid}" width="16" height="16" patternUnits="userSpaceOnUse"><path d="M16 0H0V16" fill="none" stroke="${C.grid}" stroke-width="1"/></pattern></defs>
+<rect width="${W}" height="${H}" fill="url(#${gid})"/>
+<g class="reg-b"><path d="${area(cp)}" fill="url(#${hid})"/><path d="M${cp.join(' L')}" fill="none" stroke="${C.blue}" stroke-width="2"/></g>
+${rp ? `<g class="reg-w"><path d="${area(rp)}" fill="${C.paper}"/></g><g class="reg-l"><path d="M${cp.join(' L')}" fill="none" stroke="${C.blue}" stroke-width="2"/></g>` : ''}
+${sel}${marks(W, H)}</svg>`);
+    if (S.playing.playing && S.playing.bandId) breathe(true);
+  }
   function updateSelLines() {
-    const b = S.res.comparison.bands[S.sel];
-    root.querySelectorAll('[data-graph^=overlay]').forEach((box) => {
+    const b = selBand(S.res);
+    root.querySelectorAll('[data-graph^=overlay], [data-graph=amp]').forEach((box) => {
       const W = +box.dataset.w; if (!W) return;
       box.querySelectorAll('[data-sel-line]').forEach((l) => { l.style.transform = `translateX(${xOf(+l.dataset.selLine ? b.hi : b.lo, W).toFixed(1)}px)`; });
     });
@@ -849,7 +1238,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     const L = listenState(S.res);
     const bb = l.querySelector('[data-act=play-band]'), ab = l.querySelector('[data-act=play-all]');
     const allLabel = L.allPlaying ? '止める' : '全体を聴く';
-    l.dataset.playing = playingAttr();
+    l.dataset.playing = playingAttr(); l.dataset.kind = S.listenKind;
     for (const [btn, inner, label] of [[bb, L.bandInner, L.bandLabel], [ab, L.allInner, allLabel]]) {
       if (fresh || btn.textContent === label) continue;
       btn.querySelectorAll('.pulse-ring').forEach((x) => x.remove());
@@ -902,9 +1291,42 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     placeHead();
     const opts = { offset: st.pos, loop: st.loop ? { start: st.loop.start, end: st.loop.end } : null };
     if (bandId) opts.bandId = bandId;
-    try { await S.engine.play(take, opts); }
+    try {
+      // アンプの前の聴き比べ：2つの音量をそろえて鳴らす（差は levelDiffDb だけ補う。小さい方を割れない所まで先に上げ、足りない分だけ大きい方を下げる＝matchGains）。
+      // 帯だけのときは、2つの録音で補う量を同じにする（小さい方の補う量。帯の大きさの違いが残る）
+      const r = S.res;
+      if (isAmpRes(r) && r.tone && r.takes && r.takes.cur && r.takes.ref) {
+        let pRef = peakOf(r.takes.ref), pCur = peakOf(r.takes.cur);
+        if (bandId && typeof S.engine.bandInfo === 'function') {
+          const [a, b] = await Promise.all([S.engine.bandInfo(r.takes.ref, bandId), S.engine.bandInfo(r.takes.cur, bandId)]);
+          if (S.playWait !== wait) return;          // 準備している間に止められた・別の音に変わった
+          const G = Math.max(1e-6, Math.min(a.gain, b.gain));
+          opts.bandGainDb = 20 * Math.log10(G);
+          pRef = a.peak * G; pCur = b.peak * G;
+        }
+        const g = matchGains(r.tone.levelDiffDb, pRef, pCur);
+        opts.gainDb = S.listenKind === 'ref' ? g.ref : g.cur;
+      }
+      const l = root.querySelector('[data-listen]');
+      if (l) { l.dataset.gainDb = Number.isFinite(opts.gainDb) ? opts.gainDb.toFixed(2) : ''; l.dataset.bandGainDb = Number.isFinite(opts.bandGainDb) ? opts.bandGainDb.toFixed(2) : ''; }
+      await S.engine.play(take, opts);
+    }
     catch (e) { console.warn(e); }
     finally { if (S.playWait === wait) { S.playWait = null; if (!S.playing.playing && S.nowTake === take) S.nowTake = null; if (S.mode === 'result') updateListen(); } }
+  }
+  // 聴き比べの音量合わせ：2つの差を必ず levelDiffDb（L ＝ いま録った音 − 比べる相手）だけ補う。
+  // 小さい方を割れない所（ピーク MATCH_PEAK）まで上げる方を先に使い、足りない分だけ大きい方を下げる（2つとも小さく鳴らないように）
+  const MATCH_PEAK = 0.88, peakMem = new WeakMap();
+  function peakOf(take) {
+    let p = peakMem.get(take); if (p !== undefined) return p;
+    p = 0; const x = take.pcm; for (let i = 0; i < x.length; i++) { const a = x[i] < 0 ? -x[i] : x[i]; if (a > p) p = a; }
+    peakMem.set(take, p); return p;
+  }
+  function matchGains(L, pRef, pCur) {
+    const need = Math.abs(L), quietIsRef = L > 0, pq = quietIsRef ? pRef : pCur;
+    const room = pq > 0 ? Math.max(0, 20 * Math.log10(MATCH_PEAK / pq)) : need;
+    const up = Math.min(need, room), down = need - up;
+    return quietIsRef ? { ref: up, cur: -down } : { ref: -down, cur: up };
   }
   // 音の大きさの形：棒の数ぶんの RMS（dB）を、録音ごとに1回だけ計算して控える
   function envelope(take) {
@@ -931,11 +1353,14 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     return d;
   }
   function scrubInner(take) {
-    const env = envelope(take), d = barsPath(env), dur = takeDur(take), k = take.kind === 'solo' ? 'solo' : 'band';
+    // 色：客席は 紙白＝単体・青＝バンド、アンプの前は 紙白＝比べる相手・青＝いま録った音
+    const amp = isAmpRes(S.res), env = envelope(take), d = barsPath(env), dur = takeDur(take);
+    const k = amp ? (S.listenKind === 'ref' ? 'solo' : 'band') : (take.kind === 'solo' ? 'solo' : 'band');
+    const who = amp ? (S.listenKind === 'ref' ? '比べる相手' : 'いま録った音') : (k === 'solo' ? 'ベース単体' : 'バンド全体');
     const svg = (cls) => `<svg class="${cls}" viewBox="0 0 ${SCRUB_BARS} 100" preserveAspectRatio="none" aria-hidden="true"><path d="${d}" fill="currentColor"/></svg>`;
     return `<div class="scrub-row">
     <span class="num scrub-t">0:00</span>
-    <div class="scrub-bar k-${k}" data-scrub-bar role="slider" tabindex="0" aria-label="${k === 'solo' ? 'ベース単体' : 'バンド全体'}の聴く場所。押すとそこから鳴り、なぞるとその範囲をくり返す" aria-valuemin="0" aria-valuemax="${dur.toFixed(1)}" aria-valuenow="0" aria-valuetext="0:00">
+    <div class="scrub-bar k-${k}" data-scrub-bar role="slider" tabindex="0" aria-label="${who}の聴く場所。押すとそこから鳴り、なぞるとその範囲をくり返す" aria-valuemin="0" aria-valuemax="${dur.toFixed(1)}" aria-valuenow="0" aria-valuetext="0:00">
       ${svg('sb-dim')}${svg('sb-on')}<i class="scrub-sel" aria-hidden="true" hidden></i><i class="scrub-ph" aria-hidden="true"></i>
     </div>
     <span class="num scrub-t">${mmss(dur)}</span>
@@ -971,12 +1396,13 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     const foot = root.querySelector('[data-scrub-foot]');
     const key = st.loop ? `${loopLabel(st.loop)}${loopPlaying(take) ? '' : '|止'}` : '';
     if (foot && (foot.dataset.key !== key || !foot.firstChild)) {
+      const first = !foot.firstChild;
       foot.dataset.key = key;
       foot.innerHTML = st.loop
         ? `<p class="scrub-msg on" data-loop-line><span class="num">${loopLabel(st.loop)}</span> ${loopWord(take)}</p><button type="button" class="btn-line" data-act="loop-off">くり返しをやめる</button>`
         : '<p class="scrub-msg">押すとそこから鳴る。なぞると範囲をくり返す。</p>';
       if (footKey !== null && footKey !== key) M.anim(foot, [{ opacity: 0 }, { opacity: 1 }], { dur: M.ms('fade') });
-      revealSel();       // 行の高さが変わって、選んでいる帯の行が隠れたら、見える所まで送る
+      if (!first || !(isAmpRes(S.res) && S.enter)) revealSel();       // 行の高さが変わって、選んでいる帯の行が隠れたら、見える所まで送る（アンプの前の結果が出た瞬間は、合図に合わせて送る）
     }
     footKey = key;
     placeHead();
@@ -1024,7 +1450,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     const a = activeStyle(take);
     if (a.on) return startPlay(a.bandId);
     if (silent) return;
-    return startPlay(S.lastStyle === 'all' ? null : S.res.comparison.bands[S.sel].id);
+    return startPlay(S.lastStyle === 'all' ? null : selBand(S.res).id);
   }
   // なぞった範囲をくり返す
   function loopRange(t0, t1) {
@@ -1035,7 +1461,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     st.loop = { start: a, end: b }; st.pos = a;
     drawScrubState();
     const act0 = activeStyle(take);
-    return startPlay(act0.on ? act0.bandId : (S.lastStyle === 'all' ? null : S.res.comparison.bands[S.sel].id));
+    return startPlay(act0.on ? act0.bandId : (S.lastStyle === 'all' ? null : selBand(S.res).id));
   }
   // 指・マウスで動かす：setPointerCapture、2本目の指は無視、8px 以上動いたら「なぞる」
   let drag = null;
@@ -1090,9 +1516,9 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       else if (modeChanged) M.rise(root.querySelector('.res-scroll'), { y: 12 });
       return;
     }
-    S.prevComparison = null;
+    S.prevComparison = null; S.prevTone = null;
     if (m === 'idle' && S.cue === 'solo-done') { S.cue = null; playSoloDone(S.enterDelay || 0); }
-    if (m === 'list' || m === 'save' || m === 'share' || m === 'error') {
+    if (m === 'list' || m === 'pick' || m === 'save' || m === 'share' || m === 'error') {
       const now = performance.now();
       // ページが出る途中で中身だけ描き直したとき（持ち帰るのリンクができたなど）は、続きから動かす
       const since = modeChanged ? 0 : now - pageT0;
@@ -1106,7 +1532,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
   }
   function pageIn(since) {
     const set = (a) => { if (a && since) a.currentTime = since; };
-    if (S.mode === 'list') {
+    if (S.mode === 'list' || S.mode === 'pick') {
       set(M.rise(root.querySelector('.page-title'), { y: 12 }));
       root.querySelectorAll('.items > .item').forEach((it, i) => { if (i < 8) set(M.rise(it, { y: 12, delay: (i + 1) * M.ms('stagger-item') })); });
     } else set(M.rise(root.querySelector('.page'), { y: 12 }));
@@ -1120,6 +1546,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
 
   // 結果が出た瞬間：見る順番を動きで案内する（見出し → 図 → 帯ごとの値 → 次はここ）。途中でも操作できる
   function playEnter(d0) {
+    if (isAmpRes(S.res)) return playEnterAmp(d0);
     const r = S.res, cmp = r.comparison, prev = S.prevComparison && S.prevComparison.bands.length === cmp.bands.length ? S.prevComparison : null;
     S.prevComparison = null;
     const T = M.ms, stag = T('stagger-row');
@@ -1175,14 +1602,68 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       M.anim(pb, [{ transform: 'none' }, { transform: 'scale(1.02)', offset: 0.35 }, { transform: 'none' }], { dur: T('pulse'), delay: pulseAt, easing: 'in-out' });
     }
   }
+  // アンプの前の結果が出た瞬間：客席と同じ順番（見出し → 図 → 帯の行のバーと数字 → いちばん違う帯 → 聴くボタン）
+  function playEnterAmp(d0) {
+    const r = S.res, t = r.tone, prev = t && S.prevTone && S.prevTone.bands.length === t.bands.length ? S.prevTone : null;
+    S.prevTone = null;
+    const T = M.ms, stag = T('stagger-row');
+    root.querySelectorAll('.res-scroll .lead .ln').forEach((ln, i) => M.rise(ln, { y: 16, dur: T('head'), delay: d0 + i * 60 }));
+    root.querySelectorAll('.res-scroll .lead-sub, .res-scroll .try').forEach((e, i) => M.rise(e, { y: 8, dur: T('head'), delay: d0 + 120 + i * 40 }));
+    M.rise(root.querySelector('.res-scroll .src-tabs'), { y: 0, dur: T('head'), delay: d0 + 150 });
+    // 図：紙白の版（比べる相手）が先に出て、青の版（いま録った音）が左から刷られる
+    const box = root.querySelector('[data-graph=amp]');
+    if (box) {
+      M.anim(box.querySelector('.reg-w'), [{ opacity: 0, clipPath: 'inset(100% 0 0 0)' }, { opacity: 1, clipPath: 'inset(0 0 0 0)' }], { dur: T('paper'), delay: d0 + 100 });
+      box.querySelectorAll('.reg-b, .reg-l').forEach((g) => M.anim(g, [{ opacity: 1, clipPath: 'inset(0 100% 0 0)', transform: 'translate(5px, -3px)' }, { opacity: 1, clipPath: 'inset(0 0% 0 0)', transform: 'none' }], { dur: T('print'), delay: d0 + 250, easing: 'in-out' }));
+      box.querySelectorAll('[data-sel-line]').forEach((l) => M.anim(l, [{ opacity: 0 }, { opacity: 1 }], { dur: T('fade'), delay: d0 + 250 }));
+    }
+    const rowsAt = d0 + 300, selAt = rowsAt + 4 * stag + 250, pulseAt = selAt + T('sel') - 50;
+    const rows = root.querySelectorAll('.band-row');
+    rows.forEach((row, i) => {
+      const dl = rowsAt + i * stag;
+      M.rise(row, { y: 6, dur: T('enter'), delay: dl });
+      if (t) {
+        // 差のバーは中央から伸び、dB の数字が数える。録り直したときは前の値から。言葉が変わった行は合図を出す
+        const b = t.bands[i], pb = prev && prev.bands[i];
+        M.anim(row.querySelector('.dbar .d'), [{ transform: `scaleX(${pb ? diffScale(pb.diffDb).toFixed(3) : 0})` }, { transform: `scaleX(${diffScale(b.diffDb).toFixed(3)})` }], { dur: T('tick'), delay: dl });
+        M.tick(row.querySelector('.gap'), pb ? pb.diffDb : 0, b.diffDb, (v) => `${signedDb(v)}<small>dB</small>`, { dur: T('tick'), delay: dl });
+        if (pb && pb.verdict !== b.verdict) wordChanged(row, TONE_WORD[pb.verdict], dl + T('tick') / 2, pb.verdict !== 'same');
+      } else {
+        const b = r.shape[i], g = row.querySelector('.gap');
+        M.anim(row.querySelector('.lvl .b'), [{ transform: 'scaleX(0)' }, { transform: `scaleX(${shapeScale(b.relDb).toFixed(3)})` }], { dur: T('tick'), delay: dl });
+        if (g && !g.classList.contains('top')) M.tick(g, 0, b.relDb, (v) => `${signedDb(v)}<small>dB</small>`, { dur: T('tick'), delay: dl });
+      }
+    });
+    root.querySelectorAll('.res-scroll .note, .res-scroll > .small').forEach((e) => M.rise(e, { y: 4, delay: rowsAt + 5 * stag }));
+    if (rows.length) {
+      const row = rows[S.sel];
+      if (row) {
+        row.setAttribute('aria-pressed', 'false'); wipeRow(row, true, selAt);
+        // いちばん違う帯の行が隠れていたら、合図に合わせて見える所まで送る（動きを減らす設定では、すぐに）
+        // どの帯も同じくらい（focus なし）のときは送らない（合図する「いちばん違う帯」がなく、見出しを隠さないため）
+        // とても小さい音のまま使った結果（見出しで言い切らないとき）も送らない（見出しを先に読んでもらう）
+        const res = S.res, hasFocus = !(t && (t.focus === null || t.focus === undefined || t.notes.some((n) => /_quiet$/.test(n))));
+        if (!hasFocus) { /* 送らない */ } else if (M.reduced()) revealSel(false, row);
+        else setTimeout(() => { if (S.res === res && S.mode === 'result' && row.isConnected) revealSel(true, row); }, Math.max(0, selAt - 120));
+      }
+    }
+    const pb = root.querySelector('[data-act=play-band]');
+    if (pb && !M.reduced()) {
+      const ring = document.createElement('i'); ring.className = 'pulse-ring'; ring.setAttribute('aria-hidden', 'true'); pb.appendChild(ring);
+      const a = M.anim(ring, [{ opacity: 0.9, transform: 'none' }, { opacity: 0, transform: 'scale(1.04, 1.3)' }], { dur: T('pulse'), delay: pulseAt });
+      const done = () => ring.remove();
+      if (a) a.finished.then(done, done); else done();
+      M.anim(pb, [{ transform: 'none' }, { transform: 'scale(1.02)', offset: 0.35 }, { transform: 'none' }], { dur: T('pulse'), delay: pulseAt, easing: 'in-out' });
+    }
+  }
   // 判定の言葉が入れ替わる：前の言葉が上へ消え、新しい言葉が下から入る。行は1回だけ明るくなる
-  function wordChanged(row, oldWord, at) {
+  function wordChanged(row, oldWord, at, oldBold) {
     const vw = row.querySelector('.vw'); if (!vw) return;
     if (!M.reduced()) {
       // 前の言葉は、新しい言葉の隣（行の直下）に同じ位置で重ねる（新しい言葉の透明度に巻き込まれないように）
       const o = document.createElement('span'); o.className = 'vw-old'; o.setAttribute('aria-hidden', 'true'); o.textContent = oldWord;
       o.style.left = vw.offsetLeft + 'px'; o.style.top = vw.offsetTop + 'px'; o.style.width = vw.offsetWidth + 'px';
-      if (oldWord === VERDICT_WORD.buried) o.style.fontWeight = '900';
+      if (oldWord === VERDICT_WORD.buried || oldBold) o.style.fontWeight = '900';
       row.appendChild(o);
       const a = M.anim(o, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-8px)' }], { dur: M.ms('swap'), delay: at });
       const done = () => o.remove();
@@ -1254,10 +1735,48 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     switch (name) {
       case 'rec-solo': return startTake('solo');
       case 'rec-band': return startTake('band');
+      case 'rec-amp': return startTake('amp');
+      case 'place-seat': case 'place-amp': {      // 置く前の画面の切り替え。録りかけはどちらも消さない
+        const next = name.slice(6);
+        if (S.mode !== 'idle' || S.place === next) return;
+        const old = root.querySelector('.place-tabs .src-ind'), from = old ? getComputedStyle(old).transform : 'none';
+        S.place = next; savePlace(); S.status = ''; S.held = null; S.info = ''; S.cue = null;
+        render();
+        // 下線は前の位置から新しいタブへすべる（作り直した線を、前の位置から動かす）。見出しは下から入る
+        const ind = root.querySelector('.place-tabs .src-ind');
+        if (ind) M.anim(ind, [{ transform: from === 'none' ? 'translateX(0px)' : from }, { transform: getComputedStyle(ind).transform.replace(/^none$/, 'translateX(0px)') }], { dur: M.ms('slide'), easing: 'in-out' });
+        root.querySelectorAll('.lead .ln').forEach((ln, i) => M.rise(ln, { y: 8, dur: M.ms('head'), delay: i * 60 }));
+        return;
+      }
+      case 'ref-pick': S.returnTo = S.mode; S.status = ''; S.items = await listSessions(); return setMode('pick');
+      case 'ref-set': case 'ref-none': {
+        const sess = name === 'ref-set' ? await getSession(el.dataset.id) : null;
+        if (name === 'ref-set' && !refCandidate(sess)) return;
+        setRef(sess);
+        const r = S.res;
+        // 録った結果から選び直した：同じ録音を、新しい比べる相手と比べ直す（新しい結果として出す）
+        if (S.mode === 'pick' && S.returnTo === 'result' && isAmpRes(r) && r.live && r.takes && r.takes.cur) {
+          S.ampTake = r.takes.cur; syncPendingAmp();
+          await buildAmpResult(r.takes.cur);
+          S.enter = true; S.status = sess ? '' : '比べる相手なしにしました。';
+          return setMode('result');
+        }
+        if (S.mode === 'result') { S.status = '比べる相手から外しました。'; return render(); }     // 記録から開いた結果で外した
+        if (S.mode === 'pick' && S.returnTo === 'result' && r) { S.status = ''; return setMode('result'); }
+        S.info = sess ? `比べる相手：${refLabel(sess)}。別のアンプで、またはつまみを変えて録ると、違いが出ます。` : '比べる相手なしにしました。';
+        return startIdle();
+      }
+      case 'ref-this': {        // この音を、比べる相手にする（まだ残していなければ、記録に残す画面を通す）
+        const r = S.res; if (!isAmpRes(r)) return;
+        if (!r.saved || !r.id) { S.afterSave = 'ref'; S.status = ''; return setMode('save'); }
+        if (!refCandidate(r)) return;
+        return useAsRef(r.id);
+      }
       case 'stop': return stopTake();
       case 'list': S.returnTo = S.mode; S.status = ''; S.confirmDel = null; S.items = await listSessions(); return setMode('list');
       case 'back':
-        S.status = '';
+        S.status = ''; S.afterSave = null;
+        if (S.mode === 'pick') return (S.returnTo === 'result' && S.res) ? setMode('result') : startIdle();
         if (S.mode === 'list' && S.returnTo === 'result' && S.res) return setMode('result');
         if (S.mode === 'save' || S.mode === 'share') return setMode('result');
         if (S.mode === 'list' && S.returnTo === 'error') return setMode('error');
@@ -1281,12 +1800,12 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
         if (bandOn && S.engine && S.res && S.res.takes) {
           const take = S.nowTake || curTake();
           if (take && S.playing.playing && typeof S.engine.position === 'function') { const p = S.engine.position(); if (p !== null && p !== undefined) scrubOf(take).pos = p; }
-          pr = startPlay(S.res.comparison.bands[i].id);     // 前の帯の音はここで止まる
+          pr = startPlay(bandsOf(S.res)[i].id);     // 前の帯の音はここで止まる
         }
         applySel(old, i);       // 作り直さず、その場で書き換える
         return pr;
       }
-      case 'src-solo': case 'src-band': {
+      case 'src-solo': case 'src-band': case 'src-ref': case 'src-cur': {
         const next = name.slice(4);
         if (S.engine && (S.playing.playing || S.playWait)) { S.playWait = null; engStop(); }
         S.listenKind = next;
@@ -1299,7 +1818,7 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       case 'play-band': case 'play-all': {
         const r = S.res; if (!r || !r.takes) return;
         if (!(await ensureEngine())) return;
-        const bandId = name === 'play-band' ? r.comparison.bands[S.sel].id : null;
+        const bandId = name === 'play-band' ? selBand(r).id : null;
         if (S.playing.playing && (S.playing.bandId || null) === bandId) { engStop(); placeHead(); return; }
         if (S.playWait && (S.playWait.bandId || null) === bandId) { S.playWait = null; engStop(); updateListen(); return; }   // 準備中にもう一度押したら取りやめ
         return startPlay(bandId);
@@ -1317,6 +1836,20 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       case 'save': S.status = ''; return setMode('save');
       case 'save-do': {
         const r = S.res;
+        if (isAmpRes(r)) {
+          r.name = root.querySelector('#f-name').value.trim();
+          r.date = root.querySelector('#f-date').value || today();
+          r.memo = root.querySelector('#f-memo').value.trim();
+          const id = await saveSession(ampSessionOf(r));
+          r.id = id;
+          if (r.takes && r.takes.cur) await saveTakePcm(id, 'solo', r.takes.cur.sampleRate, r.takes.cur.pcm);
+          // 残したら名前の欄は空に戻す（次に録る音が、前の名前を名乗らないように）
+          r.saved = true; if (r.live) { S.ampName = ''; clearPendingAmp(); }
+          try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* なくてもよい */ }
+          if (S.afterSave === 'ref') { S.afterSave = null; return useAsRef(id); }
+          S.status = '記録に残しました。';
+          return setMode('result');
+        }
         r.venue = root.querySelector('#f-venue').value.trim();
         r.date = root.querySelector('#f-date').value || today();
         r.memo = root.querySelector('#f-memo').value.trim();
@@ -1352,10 +1885,17 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       case 'del-yes': {
         const id = el.dataset.id;
         await deleteSession(id);
+        const wasRef = !!(S.ampRef && S.ampRef.id === id);
+        if (wasRef) setRef(null);                                   // 比べる相手だった記録を消した → 比べる相手なし
+        if (S.refPcm && S.refPcm.id === id) S.refPcm = null;
         const live = S.res && S.res.live ? S.res : S.stash;
-        if (live && live.id === id) { live.saved = false; live.id = null; pendingHas.solo = pendingHas.band = false; syncPending(); }   // 録った結果の記録を消した → 録りかけに戻す
+        if (live && live.id === id) {                               // 録った結果の記録を消した → 録りかけに戻す
+          live.saved = false; live.id = null;
+          if (isAmpRes(live)) { S.ampTake = live.takes && live.takes.cur; syncPendingAmp(); }
+          else { pendingHas.solo = pendingHas.band = false; syncPending(); }
+        }
         if (S.res && !S.res.live && S.res.id === id) { S.res = null; S.returnTo = 'idle'; }     // 一覧から開いていた記録を消した
-        S.confirmDel = null; S.items = await listSessions(); S.status = '消しました。'; return render();
+        S.confirmDel = null; S.items = await listSessions(); S.status = wasRef ? '消しました。比べる相手だったので、比べる相手なしにしました。' : '消しました。'; return render();
       }
       case 'new':
         S.status = ''; S.held = null;
@@ -1364,7 +1904,12 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
         if (S.res && !S.res.live) {     // 持ち帰った結果・記録を閉じるだけ（録りかけには触らない）
           if (S.res.source === 'shared') rememberShared(null);
           S.res = null;
-          return closeToBase(!S.stash && S.solo && !S.band ? `前に録ったベース単体（${mmss(S.solo.analysis.duration)}）が残っています。つづきはバンドで録ります。` : '');
+          return closeToBase(!S.stash && S.place === 'seat' && S.solo && !S.band ? `前に録ったベース単体（${mmss(S.solo.analysis.duration)}）が残っています。つづきはバンドで録ります。` : '');
+        }
+        if (isAmpRes(S.res)) {          // アンプの前で録った音を捨てて、置く前へ（客席の録りかけには触らない）
+          S.ampTake = null; S.res = null; S.stash = null;
+          clearPendingAmp();
+          return startIdle();
         }
         S.solo = null; S.band = null; S.res = null; S.stash = null;           // 録った結果を捨てて、最初から
         clearPending();
@@ -1397,13 +1942,14 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
       if (error) { S.errorCode = error; setMode('error'); return; }
       sharedCode = sharedCode || rememberedShared();       // 読み込み直す前に開いていたリンク
       if (sharedCode) {
-        // リンクを閉じたら元の結果に戻れるよう、先に録りかけを戻しておく
-        if (window.isSecureContext && await ensureEngine() && await restorePending() && S.solo && S.band) buildLiveResult();
+        // リンクを閉じたら元の結果に戻れるよう、先に録りかけ（客席・アンプの前とも）と比べる相手を戻しておく（openSession が取っておく）
+        if (window.isSecureContext && await ensureEngine()) await restoreLive();
         await openShared(sharedCode); return;
       }
       if (!(await ensureEngine())) return;
-      if (await restorePending()) {       // 読み込み直す前の録りかけがあった
-        if (S.solo && S.band) { buildLiveResult(); S.enter = true; S.status = '読み込み直す前の結果を戻しました。まだ記録には残していません。'; setMode('result'); return; }
+      const kind = await restoreLive();
+      if (kind === 'amp' || kind === 'seat') { S.enter = true; S.status = '読み込み直す前の結果を戻しました。まだ記録には残していません。'; setMode('result'); return; }
+      if (kind === 'seat-solo' && S.place === 'seat') {
         await startIdle(`前に録ったベース単体（${mmss(S.solo.analysis.duration)}）が残っています。つづきはバンドで録ります。`);
         return;
       }
@@ -1411,6 +1957,6 @@ ${sel}${big ? axisLabels(W, H - 8, C.ground) : ''}${marks(W, H)}</svg>`);
     },
     openShared,
     // 新しい版に入れ替わったとき：何も録っていない置く前の画面でだけ、読み込み直す
-    canReload: () => S.mode === 'idle' && !S.solo && !S.band,
+    canReload: () => S.mode === 'idle' && !S.solo && !S.band && !S.ampTake,
   };
 }

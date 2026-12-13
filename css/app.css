@@ -166,7 +166,7 @@ textarea.field { height: 96px; padding: 8px 12px; line-height: 1.6; resize: none
 /* 下線は1本だけ。選んだ方へすべる */
 .src-ind { position: absolute; left: 0; bottom: 0; height: 3px; width: calc((100% - 16px) / 2); background: var(--paper); transform-origin: left; pointer-events: none;
   transition: transform var(--dur-slide) var(--ease-in-out); }
-.src-tabs[data-on="band"] .src-ind { transform: translateX(calc(100% + 16px)); }
+.src-tabs:is([data-on="band"], [data-on="cur"], [data-on="amp"]) .src-ind { transform: translateX(calc(100% + 16px)); }
 div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
 .src-tab .num { font-weight: 700; font-size: 17px; margin-left: auto; }
 .sw { width: 16px; height: 16px; flex: none; display: block; }
@@ -344,3 +344,56 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
 
 /* とても小さい録音を「このまま使う」 */
 .btn-line.held { margin-top: 8px; flex: none; align-self: flex-start; }
+
+/* ---- アンプの前で確かめる ---- */
+/* 置く前の画面の切り替え（客席／アンプの前）。見た目は聴く録音のタブと同じ */
+.place-tabs { flex: none; margin-top: 4px; }
+.place-tab { justify-content: center; font-size: 15px; }
+.venue.wide > span { width: 84px; }
+/* 知らせの1行（注意ではないので朱を使わない） */
+.info { margin-top: 8px; padding-left: 12px; border-left: 2px solid var(--paper); font-size: 13px; line-height: 1.6; color: var(--paper); flex: none; }
+.ref-row { display: flex; align-items: center; gap: 12px; margin-top: 16px; flex: none; min-height: 44px; }
+.ref-k { flex: none; width: 84px; font-size: 13px; line-height: 1.3; color: var(--weak); }
+/* 名前と日付は別の行（名前が長くても日付が途中で折れない） */
+.ref-v { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.ref-name { font-size: 15px; line-height: 1.3; overflow-wrap: anywhere; }
+.ref-v .num { font-weight: 700; font-size: 13px; line-height: 1.3; color: var(--weak); }
+.ref-row .btn-line { flex: none; height: 44px; font-size: 14px; min-width: 64px; }
+.step.one { padding-left: 0; }
+/* 結果：図・帯の行 */
+.res-amp .graph-box { margin-top: 16px; flex: 1 1 96px; min-height: 56px; max-height: 140px; }
+.res-amp .src-tabs { margin-top: 8px; }
+/* 差のバー：中央が 0。右へ伸びると強い、左へ伸びると弱い（scaleX の符号で向きを変える） */
+:is(.band-row, .row-ghost) .dbar { flex: 1; min-width: 0; height: 16px; position: relative; border: 1px solid var(--line); }
+:is(.band-row, .row-ghost) .dbar::before { content: ''; position: absolute; left: 50%; top: -4px; bottom: -4px; width: 1px; background: var(--weak); }
+:is(.band-row, .row-ghost) .dbar .d { position: absolute; left: 50%; top: 0; bottom: 0; width: 50%; background: var(--blue); transform-origin: left; display: block; }
+:is(.band-row, .row-ghost)[aria-pressed="true"] .dbar::before { background: var(--ground); }
+/* 形のバー（比べる相手がないとき）：いちばん大きい帯が端まで */
+:is(.band-row, .row-ghost) .lvl { flex: 1; min-width: 0; height: 16px; position: relative; border: 1px solid var(--line); }
+:is(.band-row, .row-ghost) .lvl .b { position: absolute; inset: 0; background: var(--blue); transform-origin: left; display: block; }
+.rows.tone :is(.band-row, .row-ghost) .gap { width: 52px; }
+.rows.shape :is(.band-row, .row-ghost) .gap { width: 96px; }
+.rows.shape :is(.band-row, .row-ghost) .gap.top { font-family: var(--jp); font-weight: 900; font-size: 13px; line-height: 1.3; }
+.rows.tone :is(.band-row, .row-ghost) .vw { width: 72px; }
+/* 記録の一覧：アンプの前の記録の札 */
+.item-main .tag-amp { display: inline-block; margin-right: 8px; padding: 0 4px; border: 1.5px solid var(--paper); font-size: 12px; font-weight: 900; line-height: 1.5; vertical-align: 2px; }
+.tag-now { flex: none; padding: 0 4px; background: var(--paper); color: var(--ground); font-size: 12px; font-weight: 900; line-height: 1.6; }
+.chips-none { flex: none; font-size: 12px; line-height: 1.6; color: var(--weak); }
+.pick .form + .form { margin-top: 12px; }
+
+/* アンプの前の見出し：「胴が、」「強い。」は折れない固まり（1行に収まれば1行） */
+.amp-lead .ln { white-space: nowrap; }
+/* 行の下の注記 */
+.res-amp .amp-note { margin-top: 4px; flex: none; }
+.res-amp .amp-note + .amp-note { margin-top: 0; }
+/* 記録の一覧：比べる相手の行（長い名前は fitLines で「…」に詰める） */
+.item > .item-ref { margin-top: -8px; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; font-size: 13px; line-height: 1.6; color: var(--weak); }
+/* アンプの前で足した文は、文節の切れ目で折る（対応していないブラウザーでは今までどおり） */
+.phrase, .res-amp .note { word-break: auto-phrase; }
+/* 結果（アンプの前）の図：低い画面では小さくして、いちばん違う帯の行を送らずに見せる。高い画面では大きく */
+@media (min-height: 801px) { .res-amp .graph-box { min-height: 88px; } }
+
+/* 記録の一覧：アンプの前の札（強・同・弱）。塗りを使わず、字と枠だけ（客席の札の塗りと取り違えないように） */
+.chip.tone { color: var(--paper); }
+.chip.tone.more, .chip.tone.less { box-shadow: inset 0 0 0 1.5px var(--paper); }
+.chip.tone.same { color: var(--weak); font-weight: 500; }

@@ -123,3 +123,82 @@ export function shareUrl(code)                // → location.origin + location.
   - 再生位置の線は requestAnimationFrame で engine.position() を読み、transform で動かす（動きを減らす設定でも動かす）。範囲が出る動きは opacity だけ
   - 目印：[data-scrub]・[data-scrub-bar]（role="slider"、左右の矢印で1秒、aria-valuenow は秒）・[data-scrub-foot]・[data-loop-line]。[data-listen] の data-playing ＝ いま鳴っている帯の id／all／空
 - スマホの手ざわり：viewport-fit=cover と safe-area、100dvh、タップの光を消す、:active の押した感じ、16px 未満の入力欄を作らない、overscroll-behavior。
+
+## 追加：アンプの前で確かめる（12/13）
+同じスマホ・同じ距離で録った2つの録音を比べる道具（「マイクで録った音の再現」ではない）。客席チェックの流れ・見た目・試験はそのまま。
+
+### js/analysis.js（純粋な計算。node で試験できる）
+```js
+export const TONE = { same: 3 };               // dB。仮の値（THRESH と同じく実機で決め直す）。|diffDb| がこれ以上なら多い／少ない
+export const TONE_WORD  = { more: '多い', same: '同じくらい', less: '少ない' };
+export const TONE_KANJI = { more: '多', same: '同', less: '少' };
+export function toneVerdict(diffDb)            // diffDb >= TONE.same → 'more'、<= −TONE.same → 'less'、その間 → 'same'
+export function compareTone(ref, cur)          // ref＝比べる相手、cur＝いま録った音（analyzeTake の結果か summarizeTake の写し）
+// → { bands: [{ id, name, lo, hi, diffDb, verdict }], levelDiffDb, focus, notes }
+//   raw_i = cur.bandDb[i] − ref.bandDb[i]、levelDiffDb = raw の平均（5帯）、diffDb_i = raw_i − levelDiffDb（全体の音量をそろえた形の違い。合計は 0）
+//   focus：|diffDb| が最大で 'same' でない帯の番号。なければ null
+//   notes：takeNotes(ref,'ref') と takeNotes(cur,'cur')。*_quiet をいちばん先に
+export function takeNotes(a, prefix)           // → ['<prefix>_quiet'（loudDb <= SILENT_LOUD_DB）, '_clipped'（clipRatio > 0.001）, '_low'（lowReliable === false）, '_short'（usedSeconds < 3）]
+export function toneFocus(bands)
+export function shapeOf(a)                     // → [{ id, name, lo, hi, relDb }]。いちばん大きい帯が 0、ほかは何dB下か（判定の言葉は付けない）
+export function summarizeTake(a)               // → { bandDb, spectrum(配列), loudDb, rmsDb, peakDb, clipRatio, usedSeconds, duration, lowReliable }。記録と写しに入れる分
+```
+- 録音を受け取るかどうか（takeProblem）は、アンプの前でも kind 'solo' と同じ基準。
+
+### js/store.js
+```js
+export function sessionMode(s)                 // 'amp' | 'seat'（mode のない今までの記録は 'seat'）。saveSession・getSession・listSessions は mode を必ず付けて返す
+export const PENDING_IDS = { seat: 'pending', amp: 'pending-amp' }
+export function pendingId(mode)                // 録りかけの置き場。客席とアンプの前で別（互いに消し合わない）
+// アンプの前の記録：
+// AmpSession = { id, mode: 'amp', name /*アンプの名前。任意*/, date, createdAt, mic, memo, mock,
+//                take: summarizeTake(いま録った音), seconds,
+//                ref: { id, name, date, mock, ...summarizeTake(比べる相手) } | null   // 比べる相手の写し（元の記録を消しても結果が見られる）
+//                tone: compareTone(ref, take) | null }
+// 録音は1本：saveTakePcm(id, 'solo', …)。録りかけは saveTakePcm(pendingId('amp'), 'solo', …)
+// 客席の記録には mode: 'seat' を付けて残す（share.js の持ち帰りには載せない。読むときは無くても客席）
+```
+
+### js/engine.js・js/mock-engine.js（今までの引数と動きは同じ。足しただけ）
+```js
+startTake(kind, opts)        // opts.amp：アンプの前の録音（engine.js は使わない。mock-engine.js は見本の音を A → B → C → A…と替える）
+play(take, { ..., gainDb, bandGainDb })
+//   gainDb：最後に掛ける量（dB）。0 以下は下げるだけ。上げるときは割れない所（ピーク約 −1dBFS）まで
+//   bandGainDb：帯だけのときの補う量（dB）。省くと今までどおり（その録音の大きさに合わせて補う）。割れない所で頭を押さえる
+async bandInfo(take, bandId) // → { gain /*倍。play が補う量*/, peak /*補う前のピーク*/ }。play と同じ控えを使う
+// mock-engine.js：synthAmpAudio(i)（i%3 = 0:A 基準／1:B 胴+9dB・アタック−7dB／2:C A を 6dB 小さく）、MOCK_AMP_SEC=10。_lastPlay
+```
+
+### 画面（js/ui.js・css/app.css）
+- 置く前の画面のヘッダーの下に「客席／アンプの前」のタブ（data-act=place-seat／place-amp、.place-tabs。見た目と下線は聴くタブと同じ）。選んだ方は localStorage 'kyakuseki.place'。録音中・結果・一覧ではタブを出さない。切り替えても録りかけは消さない（客席の単体も、アンプの前の録った音も）
+- 見出しの帯：アンプの前に置いているとき・アンプの前の結果と記録では「アンプ前チェック」。見出しの帯の小さな2行は、収まらなければ後ろを「…」で詰める（fitHeader）
+- アンプの前・置く前：見出し「アンプの前に／置いて、録る。」、知らせの1行（.info。朱を使わない）、アンプの名前（#amp-name。任意。localStorage 'kyakuseki.ampName' は録りかけの間だけ）、いま聞こえている音、比べる相手の行（[data-ref-row]、data-act=ref-pick「選ぶ／変える」）、手順1行、録るボタン data-act=rec-amp「アンプの音を録る」
+- 比べる相手：アンプの前の記録の id を localStorage 'kyakuseki.ampRef' に覚える。選ぶ画面（mode 'pick'。data-act=ref-set data-id／ref-none）。記録がなければ「まず1回録って、記録に残す」
+- 録音中：題「アンプの音」。音割れ・2分・マイクが止まった・小さい音（quietAmp の文）・短すぎ・「このまま使う」は客席と同じ
+- 結果（S.res.mode === 'amp'）：data-graph="amp"（相手なし：青の1色／相手あり：紙白＝比べる相手、青＝いま録った音を levelDiffDb だけずらして重ね刷り。.reg-w・.reg-b・.reg-l）
+  - 相手なし：「このアンプの音。」、行は .lvl（いちばん大きい帯が端）と「−6dB」／「いちばん大きい」。下：ref-this「この音を、比べる相手にする」（残していなければ記録に残す画面を通す。S.afterSave='ref'）、rec-amp、save
+  - 相手あり：見出し「◯◯が、多い。」／「どの帯も、同じくらい。」／*_quiet なら「音が小さく、判定は不確か。」。下の文（何と比べたか・全体の音量をそろえたこと）と全体の音量の1行（[data-level]）。行は .dbar .d（中央が 0、scaleX(diffDb/12)）・「+5dB」・言葉。聴くタブ src-ref／src-cur（比べる相手の録音がなければ色の見方だけと [data-no-ref] の1行）。下：rec-amp、ref-pick、save
+  - 記録から開いた結果：new、ref-this（いまの比べる相手なら ref-none「比べる相手から外す」）、save。家へ持ち帰るは出さない
+  - 聴き比べ：大きい方を levelDiffDb だけ下げて鳴らす（gainDb）。帯だけのときは2つの bandInfo の小さい方の補う量（bandGainDb）。[data-listen] の data-kind・data-gain-db・data-band-gain-db に出す
+  - 選んでいる帯：focus、なければ |diffDb| 最大（相手なしは、いちばん大きい帯）。アンプの前は、描いたときには選んだ行まで送らない（見出しと比べた相手の1文を先に読んでもらう）
+- 記録の一覧：アンプの前は「アンプ」の札（.tag-amp）・名前・比べる相手・多同少の札（相手なしは「形だけ」）。li[data-mode]。比べる相手だった記録を消すと設定を外す
+- 読み込み直し：客席・アンプの前の録りかけを両方戻す。いま選んでいる置き場所の結果を先に出す
+- 動き：結果が出た瞬間（見出し → 図 → 行のバーと数字（録り直しは前の差から）→ 選んだ帯 → 聴くボタン）、置く場所のタブの下線（作り直した線を前の位置から transform で）、録音の始まりと終わり、選ぶ画面の出入り。transform・opacity・clip-path だけ、動きを減らす設定では opacity だけ
+- 試験：tests/engine/tone.test.js・tone-store.test.js、tests/ui/amp_test.py（AMP UI GATE。shots/amp_*.png）、tests/ui/motion_test.py の run_amp_motion、tests/e2e_test.py の「アンプの前で確かめる」
+- 直し（12/13・指示役の確認後）：
+  - 結果（比べる相手あり）の見出しは「胴が、」「多い。」を折れない固まり（.amp-lead .ln）にして、1行に収まれば1行、収まらなければ「、」の後ろで折る（fitLead が折れた所に改行を置く）。見出しの下は何と比べたかの1文だけ。「全体の音量をそろえて比べています。全体の音量は…」は帯の行のすぐ下の注記（[data-level]、.amp-note）
+  - 結果が出た瞬間、いちばん違う帯の合図（selAt）に合わせ、その行が隠れていれば最小限だけなめらかに送る（revealSel(true)。動きを減らす設定ではすぐ）。どの帯も同じくらい（focus なし）のときは送らない。図は低い画面（高さ 800 以下）で最小 56px、高い画面で 88px
+  - 相手なしの注記は「数字は、いちばん大きい帯から何dB小さいか。」の1行。録るボタンの下は「スピーカーの正面、50cmくらいに置く。」／「比べるときは、毎回同じ距離で。」の2行
+  - 記録の一覧：比べる相手は自分の行（.item-ref、data-fit。長い名前は fitHeader と同じ仕組みで後ろを「…」）
+  - 記録に残したら（比べる相手にしたときも）アンプの名前の欄を空に戻す。録り直し・読み込み直しでは、まだ残していない録音の名前を消さない
+  - アンプの前で足した文（.phrase と結果の .note）に word-break: auto-phrase。客席の文には付けない
+  - 試験：amp_test.py の明暗差の判定で、貼り付けた帯の後ろに隠れて測らなかった点の数と、その文字を状態ごとの1行に出す
+- 直し（12/13・検証役の REJECT 後）：
+  - 起動の道（読み込み直し・持ち帰りのリンク）を問わず、restoreLive() が比べる相手と、客席・アンプの前の録りかけを戻す（1か所）。リンクを閉じると、取っておいた結果（アンプの前を含む）へ戻る
+  - 比べる相手の覚え場所は、本物 'kyakuseki.ampRef'／見本の音 'kyakuseki.ampRef.mock'。本物のマイクのときは、見本の音の記録を候補にしない（選ぶ画面・開いた記録の「比べる相手にする」）。比べる相手が見本の音なら、呼び名に「・見本の音」を付ける（refLabel）
+  - compareTone の levelDiffDb は raw の中央値（median）。1〜2本の帯だけが違うとき、変えていない帯は 0（同じくらい）のまま。3本が動けば、動いていない2本の方が「弱い／強い」になる
+  - 言葉：TONE_WORD = { more: '強い', same: '同じくらい', less: '弱い' }、TONE_KANJI = { more: '強', same: '同', less: '弱' }
+  - 比べる相手なし：見出し「録った音の形。」、下の文「スマホのマイクのくせも入った形です。同じ置き方で録った音どうしを比べると、違いが分かります。」。とても小さい音なら「音が小さく、形は不確か。」と注意 cur_quiet_shape（…形は不確かです）
+  - 記録の一覧のアンプの前の札は、塗りなし（強・弱＝紙白の枠と字、同＝薄い字）。名前がなければ「名前なし」
+  - とても小さい音のまま使った結果は、結果が出た瞬間に帯の行まで送らない
+  - 聴き比べの音量：差は必ず levelDiffDb だけ補う。小さい方を割れない所（ピーク 0.88）まで上げ、足りない分だけ大きい方を下げる（matchGains。帯だけのときは、そろえた補う量のあとのピークで同じ計算）

@@ -33,12 +33,19 @@ function run(d, store, mode, fn) {
   });
 }
 
+// 記録の種類：'seat'＝客席（mode のない今までの記録も客席）／'amp'＝アンプの前
+export function sessionMode(s) { return s && s.mode === 'amp' ? 'amp' : 'seat'; }
+const withMode = (s) => (s ? { ...s, mode: sessionMode(s) } : s);
+// 保存する前の録音（録りかけ）の置き場。客席とアンプの前で分ける（互いに消し合わない）。アンプの前は録音1本（kind 'solo'）
+export const PENDING_IDS = { seat: 'pending', amp: 'pending-amp' };
+export function pendingId(mode) { return mode === 'amp' ? PENDING_IDS.amp : PENDING_IDS.seat; }
+
 function newId() {
   return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
 export async function saveSession(session) {
-  const s = { ...session };
+  const s = { ...session, mode: sessionMode(session) };
   if (!s.id) s.id = newId();
   if (!s.createdAt) s.createdAt = Date.now();
   const d = await openDb();
@@ -52,14 +59,14 @@ export async function listSessions() {
   let all = [];
   if (d) { try { all = await run(d, 'sessions', 'readonly', (os) => os.getAll()); } catch (e) { all = []; } }
   for (const s of mem.sessions.values()) if (!all.some((x) => x.id === s.id)) all.push(clone(s));
-  return all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return all.map(withMode).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 }
 
 export async function getSession(id) {
-  if (mem.sessions.has(id)) return clone(mem.sessions.get(id));
+  if (mem.sessions.has(id)) return withMode(clone(mem.sessions.get(id)));
   const d = await openDb();
   if (!d) return null;
-  try { return (await run(d, 'sessions', 'readonly', (os) => os.get(id))) || null; } catch (e) { return null; }
+  try { return withMode((await run(d, 'sessions', 'readonly', (os) => os.get(id))) || null); } catch (e) { return null; }
 }
 
 export async function deleteSession(id) {

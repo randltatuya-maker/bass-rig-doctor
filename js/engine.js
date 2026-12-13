@@ -334,6 +334,19 @@ export function createEngine() {
       buffer.copyToChannel(take.pcm, 0);
       for (let i = 0; i < take.pcm.length; i++) { const a = Math.abs(take.pcm[i]); if (a > peakIn) peakIn = a; }
     }
+    // 聴き比べ（アンプの前）：2つの録音の音量をそろえて鳴らすため、呼ぶ側が音量を決められる（どちらも省けば今までどおり）。
+    // bandGainDb：帯だけのときの補う量（dB）。2つの録音で同じ量にすると、帯の大きさの違いが残る。割れないよう PLAY_PEAK で頭を押さえる
+    // gainDb：最後に掛ける量（dB）。0 以下なら下げるだけ。上げるときは割れない所まで
+    if (band && Number.isFinite(opts && opts.bandGainDb)) {
+      gainVal = Math.pow(10, Math.min(opts.bandGainDb, PLAY_MAX_GAIN_DB) / 20);
+      if (peakIn > 0) gainVal = Math.min(gainVal, PLAY_PEAK / peakIn);
+    }
+    let extraDb = 0;
+    if (Number.isFinite(opts && opts.gainDb)) {
+      let x = Math.pow(10, opts.gainDb / 20);
+      if (x > 1 && peakIn * gainVal * x > PLAY_PEAK) x = Math.max(1, PLAY_PEAK / Math.max(1e-9, peakIn * gainVal));
+      gainVal *= x; extraDb = 20 * Math.log10(x);
+    }
     if (resumeP) { try { await resumeP; } catch (e) { /* なし */ } }
     if (my !== playToken || !ctx) return;    // 待っている間に止められた・別の再生が始まった
     const src = ctx.createBufferSource();
@@ -349,10 +362,19 @@ export function createEngine() {
       emit('play', { playing: false, kind: null, bandId: null });
     };
     player = p;
-    lastPlay = { kind: p.kind, bandId, gain: gainVal, peak: peakIn * gainVal, offset: span.offset, loop: span.loop };
+    lastPlay = { kind: p.kind, bandId, gain: gainVal, peak: peakIn * gainVal, offset: span.offset, loop: span.loop, gainDb: extraDb };
     p.t0 = ctx.currentTime;
     src.start(0, span.offset);
     emit('play', { playing: true, kind: p.kind, bandId, duration: span.dur, offset: span.offset, loop: span.loop ? { ...span.loop } : null });
+  }
+
+  // 帯だけの音の、補う量（倍）と補う前のピーク。play と同じ控えを使う（2つの録音の補う量をそろえるため。続けて play しても作り直さない）
+  async function bandInfo(take, bandId) {
+    const band = BANDS.find((b) => b.id === bandId);
+    if (!take || !take.pcm || !take.pcm.length) throw err('notake', '聴く録音がありません');
+    if (!band) throw err('badband', '帯の指定が正しくありません: ' + bandId);
+    const r = await renderBand(take, band);
+    return { gain: r.gain, peak: r.peak };
   }
 
   // いま鳴っている位置（秒）。くり返しの折り返しも含める。鳴っていなければ null
@@ -379,7 +401,7 @@ export function createEngine() {
   }
 
   // MAX_TAKE_SEC は API.md の約束どおり 120。確認用に書き換えられるよう、録音中はこの値を読む
-  const api = { open, close, on, resume, isRunning, startTake, elapsed, stopTake, play, position, stop, MAX_TAKE_SEC,
+  const api = { open, close, on, resume, isRunning, startTake, elapsed, stopTake, play, bandInfo, position, stop, MAX_TAKE_SEC,
     get _lastPlay() { return lastPlay; } };
   return api;
 }
