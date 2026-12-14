@@ -114,6 +114,9 @@ CHECK_JS = r"""
     const pts = [[rr.left + 2, midY], [rr.left + rr.width / 2, midY], [rr.right - 2, midY]];
     for (const [x, y] of pts) {
       if (x < 0 || x > vw || y < V.t || y > V.b) continue;
+      // 測る点が、不透明な貼り付けた帯（置く前の画面の録るボタンの帯）の後ろに送られて隠れているときは測らない（amp_test.py と同じ決まり。12/14：
+      // 置き方の絵が入って、手順の行が帯の後ろへ送られるようになったため）。隠れた点の数は out.hiddenPts に数えて出す
+      if (stuck.some(k => { if (k.el.contains(e) || x < k.l || x > k.r || y < k.t || y > k.b) return false; const hit = document.elementFromPoint(x, y); return !!hit && (hit === k.el || k.el.contains(hit)); })) { out.hiddenPts = (out.hiddenPts || 0) + 1; continue; }
       const bg = bgAt(e, x, y); if (bg === "pattern") { out.contrast.push(sel(e) + " 模様の上の文字"); break; }
       const c = cr(fg.rgb, bg); if (c < need) { out.contrast.push(sel(e) + " " + c.toFixed(2) + " < " + need + " (" + fs + "px)"); break; }
     }
@@ -199,7 +202,7 @@ async def check_state(gate, pg, name, w, h, errors):
     # 太字は全体の3割まで（和文で数える。数字の書体は 700/900 の2段なので除く。見本 ref/ の結果は 13〜24%）
     bold = (res["jpBold"] / res["jpChars"] * 100) if res["jpChars"] else 0
     if bold > 30: probs.append(f"和文の太字が {bold:.0f}%（3割まで）")
-    print(f"[{label}] 文字 {res['texts']}か所 / 和文の太字 {bold:.0f}% / 書体 {json.dumps(fams, ensure_ascii=False)} / 問題 {len(probs)}")
+    print(f"[{label}] 文字 {res['texts']}か所 / 和文の太字 {bold:.0f}% / 書体 {json.dumps(fams, ensure_ascii=False)} / 帯の後ろに隠れて明暗差を測らなかった点 {res.get('hiddenPts', 0)} / 問題 {len(probs)}")
     for x in probs: gate.fail(label, x)
 
 

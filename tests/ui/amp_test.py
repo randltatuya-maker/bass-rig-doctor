@@ -128,8 +128,9 @@ async def run_amp(gate, browser, base, w, h):
     await pg.wait_for_selector("#app.idle .mic:has-text('見本')")
     await pg.wait_for_function("document.querySelector('[data-live-path]').getAttribute('d').length > 100")
     # 客席で単体だけ録っておく（アンプの前へ切り替えても消えないこと）
-    tabs = await pg.evaluate("[...document.querySelectorAll('.place-tabs [data-act]')].map(b => [b.dataset.act, b.textContent.trim(), b.getAttribute('aria-pressed')])")
-    chk(tabs == [["place-seat", "客席", "true"], ["place-amp", "アンプの前", "false"]], "置く前の画面に「客席」「アンプの前」のタブ（客席を選んでいる）", str(tabs))
+    # 12/14 からタブは2行（1行目が名前、2行目が目的）。名前と目的を分けて読む
+    tabs = await pg.evaluate("[...document.querySelectorAll('.place-tabs [data-act]')].map(b => [b.dataset.act, b.querySelector('.pl-name').textContent.trim(), b.getAttribute('aria-pressed'), b.querySelector('.pl-aim').textContent.trim()])")
+    chk(tabs == [["place-seat", "客席", "true", "バンドの中での聞こえ方"], ["place-amp", "アンプの前", "false", "アンプやつまみの違い"]], "置く前の画面に「客席」「アンプの前」のタブ（客席を選んでいる）と、それぞれの目的", str(tabs))
     await U.record(pg, "rec-solo", 0.6); await pg.click("[data-act=stop]")
     await pg.wait_for_selector("#app.idle [data-act=rec-band]"); await U.settle(pg)
 

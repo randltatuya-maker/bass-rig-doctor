@@ -152,19 +152,20 @@ async def run_motion(gate, browser, base, w, h):
     await pg.wait_for_function("document.querySelector('[data-live-path]').getAttribute('d').length > 100")
     allseen = []
 
-    # E. 録音の始まり：押した点から朱が丸く広がる
+    # E. 録音の始まり：朱の画面が上から幕のように開く（12/14 に丸く広がる形から変えた。#app は clip-path の inset で開き、位置は動かさない。細かい確かめは illust_test.py の幕の試験）
     await js_click(pg, "[data-act=rec-solo]", "#app.rec")
     a = await anims(pg); allseen += a
-    gate.check(has(a, tag="MAIN", prop="clipPath") and await pg.locator(".screen-ghost.under").count() == 1, f"{L} E 録音の始まり", "#app が clip-path の丸で広がり、前の画面の写しが下にある", json.dumps([x["cls"] or x["tag"] for x in a], ensure_ascii=False))
+    gate.check(has(a, tag="MAIN", prop="clipPath") and not has(a, tag="MAIN", prop="transform") and await pg.locator(".screen-ghost.under").count() == 1, f"{L} E 録音の始まり", "#app が clip-path の inset で上から開き（位置は動かさない）、前の画面の写しが下にある", json.dumps([x["cls"] or x["tag"] for x in a], ensure_ascii=False))
     await frames(pg, "rec_start", [0, 150, 300, 500], shots)
     await settle(pg)
-    gate.check(await pg.locator(".screen-ghost").count() == 0 and await pg.evaluate("getComputedStyle(document.getElementById('app')).clipPath") == "none", f"{L} E 終わった後", "写しが消え、切り抜きが残っていない")
+    gate.check(await pg.locator(".screen-ghost").count() == 0 and await pg.evaluate("getComputedStyle(document.getElementById('app')).clipPath") == "none"
+               and await pg.evaluate("getComputedStyle(document.getElementById('app')).transform") == "none", f"{L} E 終わった後", "写しが消え、#app に clip-path・transform が残っていない")
     await pg.wait_for_timeout(900)
 
     # E→G. 止める：朱が引いて、置く前（1が済み）へ。「済み」が判を押すように出て、数字が 1→2
     await js_click(pg, "[data-act=stop]", ".screen-ghost.over")
     a = await anims(pg); allseen += a
-    gate.check(has(a, cls="screen-ghost", prop="clipPath"), f"{L} E 止めたとき", "録音中の画面の写しが clip-path で引いていく")
+    gate.check(has(a, cls="screen-ghost", prop="clipPath"), f"{L} E 止めたとき", "録音中の画面の写しが clip-path の inset で下から上へ閉じていく")
     gate.check(has(a, cls="s", prop="transform") and has(a, sel="stepN", prop="transform") and has(a, cls="ln", prop="transform"), f"{L} G 単体を録り終えた", "「済み」の判・ボタンの数字・見出しが動いている", json.dumps([x["cls"] + "/" + x["sel"] for x in a], ensure_ascii=False))
     await frames(pg, "idle_after_solo", [0, 150, 300, 600], shots)
     await settle(pg)
@@ -337,7 +338,7 @@ async def run_reduced(gate, browser, base, w, h):
     await pg.wait_for_selector("#app.idle [data-act=rec-solo]")
     seen = []
     await js_click(pg, "[data-act=rec-solo]", "#app.rec"); seen += await anims(pg)
-    gate.check(await pg.locator(".screen-ghost").count() == 0, L, "録音の始まりに丸く広がる動きがない")
+    gate.check(await pg.locator(".screen-ghost").count() == 0, L, "録音の始まりに幕の動きがない（写しを置かない）")
     await pg.evaluate(THAW_JS); await pg.wait_for_timeout(700)
     await js_click(pg, "[data-act=stop]", "#app.idle [data-act=rec-band]"); seen += await anims(pg)
     await pg.evaluate(THAW_JS); await pg.wait_for_timeout(300)
@@ -411,14 +412,14 @@ async def run_amp_motion(gate, browser, base, w, h):
     # 録音の始まり・終わり（客席と同じ）
     await js_click(pg, "[data-act=rec-amp]", "#app.rec")
     a = await anims(pg); seen += a
-    gate.check(has(a, tag="MAIN", prop="clipPath"), f"{L} 録音の始まり", "朱が丸く広がる")
+    gate.check(has(a, tag="MAIN", prop="clipPath") and not has(a, tag="MAIN", prop="transform"), f"{L} 録音の始まり", "朱が上から開く（clip-path。位置は動かさない）")
     await pg.evaluate(THAW_JS); await settle(pg); await pg.wait_for_timeout(600)
     # 結果（比べる相手なし）が出た瞬間：見出し → 図（青）→ 帯の行のバーと数字 → 選んだ帯 → 聴くボタン
     await js_click(pg, "[data-act=stop]", "#app.result .band-row .tk")
     a = await anims(pg); seen += a
     gate.check(has(a, cls="screen-ghost", prop="clipPath") and has(a, cls="ln", prop="transform") and has(a, cls="reg-b", prop="clipPath") and has(a, cls="b", prop="transform")
                and has(a, cls="tk") and has(a, cls="row-ghost", prop="clipPath") and has(a, cls="pulse-ring"),
-               f"{L} 結果（相手なし）が出た瞬間", "朱が引き、見出し・図（青は clip-path）・バー・数字・選択の印・脈が動く")
+               f"{L} 結果（相手なし）が出た瞬間", "朱が上へ閉じ、見出し・図（青は clip-path）・バー・数字・選択の印・脈が動く")
     ends = [x["end"] for x in a if x["cls"] != "screen-ghost" and isinstance(x["end"], (int, float))]
     gate.check(max(ends) <= 1500, f"{L} 結果（相手なし） 長さ", f"{max(ends):.0f}ms で終わる")
     await frames(pg, "amp_result_noref", [0, 200, 500, 1000, 1500], shots)

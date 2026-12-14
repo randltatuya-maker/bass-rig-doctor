@@ -6,6 +6,7 @@ import { saveSession, listSessions, getSession, deleteSession, saveTakePcm, load
 import { encodeSession, decodeSession, shareUrl } from './share.js';
 import qrcode from './vendor/qrcode.mjs';
 import * as M from './motion.js';
+import { illustSvg, ILLUST_LABEL } from './illust.js';
 
 const VIEW_KEY = 'kyakuseki.view', VENUE_KEY = 'kyakuseki.venue', SHARED_KEY = 'kyakuseki.shared';
 // アンプの前：どちらに置くか（客席／アンプの前）、比べる相手（記録の id）、録りかけのアンプの名前
@@ -188,8 +189,9 @@ export function createUI(root, deps) {
       releaseMic();
       S.clipping = false;
       S.status = '録音の途中でマイクが止まりました（着信やほかのアプリなど）。もう一度録ってください。';
-      if (S.res) { setMode('result'); return; }     // 録り直しの途中だったときは、前の結果のまま
-      setMode('idle');
+      const ghost = M.snapshot(root);                // 朱の幕は、入ってきた上へ戻る
+      if (S.res) { setMode('result'); M.recede(root, ghost); return; }     // 録り直しの途中だったときは、前の結果のまま
+      setMode('idle'); M.recede(root, ghost);
       openMic().then((ok) => { if (ok && S.mode === 'idle') render(); });
     } else if (S.mode === 'idle') {
       releaseMic();
@@ -319,10 +321,10 @@ export function createUI(root, deps) {
     engStop();
     S.recKind = kind; S.wave = []; S.clipping = false; S.status = ''; S.held = null; S.info = '';
     try { if (kind === 'amp') S.engine.startTake('solo', { amp: true }); else S.engine.startTake(kind); } catch (e) { console.warn(e); return; }
-    // 録るボタンを押した点から、朱が丸く広がる（前の画面の写しを下に置く）
-    const o = pressPoint('[data-act=rec-' + kind + ']'), ghost = M.snapshot(root);
+    // 朱の画面が、上から幕のように降りてくる（前の画面の写しを下に置く）。録音は動きを待たずに始まっている
+    const ghost = M.snapshot(root);
     setMode('rec');
-    M.reveal(root, ghost, o.x, o.y);
+    M.reveal(root, ghost);
     clearInterval(timeTimer);
     timeTimer = setInterval(drawTime, 250);
   }
@@ -336,10 +338,10 @@ export function createUI(root, deps) {
     try {
       const take = await S.engine.stopTake();
       if (wasAmp) take.place = 'amp';
-      // 朱が止めるボタンへ引いてから、次の画面の動きを始める（録音中の画面の写しを上に置く）
-      const o = pressPoint('[data-act=stop]'), ghost = M.snapshot(root);
+      // 朱の幕が入ってきた上へ戻ってから、次の画面の動きを始める（録音中の画面の写しを上に置く）
+      const ghost = M.snapshot(root);
       S.enterDelay = ghost ? Math.round(M.ms('recede') * 0.8) : 0;
-      const leave = () => M.recede(root, ghost, o.x, o.y);
+      const leave = () => M.recede(root, ghost);
       S.clipping = false;
       const bad = takeProblem(take.analysis, take.kind);
       if (bad) {               // 比べる材料にならない録音は受け取らない（判定を出さない）
@@ -597,29 +599,29 @@ export function createUI(root, deps) {
   }
   function mockLine(fallback) { return S.isMock ? '見本の音（合成）' : fallback; }
 
-  let lastMode = null, lastConfirm = null, shownNotes = new Set(), pageT0 = 0;
+  let lastMode = null, lastConfirm = null, shownNotes = new Set(), pageT0 = 0, inRender = false;
   function render() {
     if (ro) { ro.disconnect(); ro = null; }
     root.className = S.mode === 'rec' ? 'rec' + (S.clipping ? ' clipping' : '') : S.mode;
+    root.toggleAttribute('data-scroll-y', S.mode === 'idle');     // 置く前の画面は、入りきらない分を縦に送る箱（css の .idle）
     const fn = { boot: renderBoot, idle: renderIdle, rec: renderRec, result: renderResult, list: renderList, pick: renderPick, save: renderSave, share: renderShare, error: renderError }[S.mode];
     root.innerHTML = fn();
-    const modeChanged = lastMode !== S.mode; lastMode = S.mode;
-    afterRender();
-    afterRenderMotion(modeChanged);
-  }
-  // 押した点（録音の始まりと終わりの丸の中心）。指の位置がなければ、そのボタンの中心
-  let lastPtr = null;
-  function pressPoint(sel) {
-    if (lastPtr && performance.now() - lastPtr.t < 1500) return lastPtr;
-    const b = root.querySelector(sel);
-    if (b) { const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }
-    return { x: innerWidth / 2, y: innerHeight * 0.8 };
+    const prevMode = lastMode, modeChanged = lastMode !== S.mode; lastMode = S.mode;
+    inRender = true;
+    try { afterRender(); } finally { inRender = false; }
+    afterRenderMotion(modeChanged, prevMode);
   }
   function renderBoot() { return `<header class="hd"><div class="brand">${brandName()}</div>${headerSub('準備しています')}</header>`; }
   // 置く前の画面の上の切り替え（客席／アンプの前）。見た目と下線の動きは、聴く録音のタブと同じ
+  // 2行目は、その使い方の目的（客席＝バンドの中での聞こえ方／アンプの前＝アンプやつまみの違い）
   function placeTabs() {
-    const one = (k, label) => `<button type="button" class="src-tab place-tab" aria-pressed="${S.place === k}" data-act="place-${k}"><span>${label}</span></button>`;
-    return `<div class="src-tabs place-tabs" role="group" aria-label="スマホを置く場所" data-on="${S.place}">${one('seat', '客席')}${one('amp', 'アンプの前')}<i class="src-ind" aria-hidden="true"></i></div>`;
+    const one = (k, label, aim) => `<button type="button" class="src-tab place-tab" aria-pressed="${S.place === k}" data-act="place-${k}"><span class="pl-name">${label}</span><span class="pl-aim">${aim}</span></button>`;
+    return `<div class="src-tabs place-tabs" role="group" aria-label="スマホを置く場所" data-on="${S.place}">${one('seat', '客席', 'バンドの中での聞こえ方')}${one('amp', 'アンプの前', 'アンプやつまみの違い')}<i class="src-ind" aria-hidden="true"></i></div>`;
+  }
+  // 置き方の絵（js/illust.js）。中の SVG は、箱の実寸が決まってから drawIllust が描く
+  function illustHtml() {
+    if (S.place === 'seat' && (S.solo || S.band)) return '';     // もう置いてある：手順の「済み」と次の手順を見せる方が大事
+    return `<div class="illust" data-illust="${S.place}" role="img" aria-label="${esc(ILLUST_LABEL[S.place])}"></div>`;
   }
   function micLabelText() { return S.mic ? (S.isMock ? 'マイク：使っていない（見本）' : (S.mic.kind === 'external' ? 'マイク：外付け' : 'マイク：内蔵')) : 'マイク：準備中'; }
   function liveHtml() {
@@ -635,15 +637,16 @@ export function createUI(root, deps) {
     const ref = S.ampRef;
     const refText = ref ? `<span class="ref-name">${esc(refLabel(ref))}</span>${ref.name ? `<span class="num">${esc(shortDate(ref.date))}</span>` : ''}` : '<span class="ref-name">なし</span>';
     return `
-<header class="hd"><div class="brand">アンプ前チェック</div>${headerSub(mockLine('録音は端末の中だけに残る'))}<button type="button" class="hd-btn" data-act="list">記録</button></header>
+<header class="hd"><div class="brand" role="heading" aria-level="1">アンプ前チェック</div>${headerSub(mockLine('録音は端末の中だけに残る'))}<button type="button" class="hd-btn" data-act="list">記録</button></header>
 ${placeTabs()}
-<h1 class="lead">${lines('アンプの前に<br>置いて、録る。')}</h1>
+${illustHtml()}
+<h1 class="lead idle-lead" data-fit-lead>${lines('アンプの前に<br>置いて、録る。')}</h1>
 ${S.info ? `<p class="info phrase" role="status">${esc(S.info)}</p>` : ''}
 ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status === S.heldText ? '<button type="button" class="btn-line held" data-act="use-held">このまま使う（判定は不確か）</button>' : ''}
-<label class="venue wide"><span>アンプの名前</span><input class="field" id="amp-name" type="text" inputmode="text" enterkeyhint="done" autocomplete="off" maxlength="40" placeholder="例：スタジオのアンプ" value="${esc(S.ampName)}"></label>
-${liveHtml()}
 <div class="ref-row" data-ref-row><span class="ref-k">比べる相手</span><span class="ref-v">${refText}</span><button type="button" class="btn-line" data-act="ref-pick">${ref ? '変える' : '選ぶ'}</button></div>
+${liveHtml()}
 <ol class="steps"><li class="step one"><div class="t"><b>ベースだけ弾く</b><span>10秒くらい。低い弦から高い弦まで</span></div></li></ol>
+<label class="venue wide"><span>アンプの名前</span><input class="field" id="amp-name" type="text" inputmode="text" enterkeyhint="done" autocomplete="off" maxlength="40" placeholder="例：スタジオのアンプ" value="${esc(S.ampName)}"></label>
 <div class="foot">
   <button type="button" class="btn-rec" data-act="rec-amp">${ICON.dot(C.ground)}<span>アンプの音を録る</span></button>
   <p class="hint phrase">スピーカーの正面、50cmくらいに置く。<br>比べるときは、毎回同じ距離で。</p>
@@ -661,16 +664,17 @@ ${liveHtml()}
       return `<div class="s">${(k === 'solo' ? 1 : 2) === next ? '次' : 'まだ'}</div>`;
     };
     return `
-<header class="hd"><div class="brand">客席チェック</div>${headerSub(mockLine('録音は端末の中だけに残る'))}<button type="button" class="hd-btn" data-act="list">記録</button></header>
+<header class="hd"><div class="brand" role="heading" aria-level="1">客席チェック</div>${headerSub(mockLine('録音は端末の中だけに残る'))}<button type="button" class="hd-btn" data-act="list">記録</button></header>
 ${placeTabs()}
-<h1 class="lead">${lines(done ? 'つぎは、<br>バンドで録る。' : '客席に置いて、<br>2回録る。')}</h1>
+${illustHtml()}
+<h1 class="lead idle-lead" data-fit-lead>${lines(done ? 'つぎは、<br>バンドで録る。' : '客席に置いて、<br>2回録る。')}</h1>
 ${S.status ? `<p class="note">${esc(S.status)}</p>` : ''}${S.held && S.status === S.heldText ? '<button type="button" class="btn-line held" data-act="use-held">このまま使う（判定は不確か）</button>' : ''}
-<label class="venue"><span>会場名</span><input class="field" id="venue" type="text" inputmode="text" enterkeyhint="done" autocomplete="off" maxlength="40" placeholder="例：リハの会場" value="${esc(S.venue)}"></label>
 ${liveHtml()}
 <ol class="steps">
   <li class="step${S.solo ? ' done' : ''}"><div class="n">1</div><div class="t"><b>ベースだけ弾く</b><span>10秒くらい。いつもの音量で</span></div>${st('solo')}</li>
   <li class="step${S.band ? ' done' : ''}"><div class="n">2</div><div class="t"><b>バンドで合わせる</b><span>1コーラスくらい</span></div>${st('band')}</li>
 </ol>
+<label class="venue"><span>会場名</span><input class="field" id="venue" type="text" inputmode="text" enterkeyhint="done" autocomplete="off" maxlength="40" placeholder="例：リハの会場" value="${esc(S.venue)}"></label>
 <div class="foot">
   <button type="button" class="btn-rec" data-act="rec-${done ? 'band' : 'solo'}">${ICON.dot(C.ground)}<span class="n" data-step-n>${next}</span><span>${done ? 'バンド全体を録る' : 'ベース単体を録る'}</span></button>
   ${done ? `<button type="button" class="btn-line" data-act="rec-solo">${ICON.dot(C.red)}<span>1 を録り直す</span></button>` : ''}
@@ -1059,7 +1063,7 @@ ${footHtml(r)}`;
   }
   function afterRender() {
     fitHeader();
-    const boxes = root.querySelectorAll('[data-graph]');
+    const boxes = root.querySelectorAll('[data-graph], [data-illust]');
     if (boxes.length && typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => drawGraphs());
       boxes.forEach((b) => ro.observe(b));
@@ -1076,12 +1080,23 @@ ${footHtml(r)}`;
     if (S.mode === 'result') { updateListen(true); drawScrubState(); }
   }
   function drawGraphs() {
+    root.querySelectorAll('[data-illust]').forEach((box) => drawIllust(box));
     root.querySelectorAll('[data-graph]').forEach((box) => {
       const kind = box.dataset.graph;
       if (kind === 'live') drawLive(box);
       else if (kind === 'amp') drawAmp(box);
       else drawOverlay(box, kind === 'overlay-a');
     });
+  }
+  // 置き方の絵：箱の大きさが変わったときだけ描き直す（入ってくる動きの途中で作り直さない）
+  function drawIllust(box) {
+    const W = Math.round(box.clientWidth), H = Math.round(box.clientHeight);
+    if (!W || !H) { box.innerHTML = ''; box.dataset.size = ''; return; }     // とても低い画面では絵を省く（css）
+    if (box.dataset.size === W + 'x' + H && box.firstElementChild) return;
+    box.dataset.size = W + 'x' + H;
+    box.innerHTML = illustSvg(box.dataset.illust, W, H);
+    box.querySelectorAll('[data-ox]').forEach((e) => { e.style.transformBox = 'view-box'; e.style.transformOrigin = `${e.dataset.ox}px ${e.dataset.oy}px`; });
+    if (!inRender) illustDrawn(box);     // 描いている最中（render）なら、afterRenderMotion が動きを決める
   }
   function axisLabels(W, y, fill) {
     let s = '';
@@ -1502,8 +1517,9 @@ ${sel}${marks(W, H)}</svg>`);
 
   // ---- 動き（決まりは js/motion.js の先頭） ----
   // 描いた直後に、その場面の動きを付ける
-  function afterRenderMotion(modeChanged) {
+  function afterRenderMotion(modeChanged, prevMode) {
     const m = S.mode;
+    if (m === 'idle') illustMotion(modeChanged, prevMode);
     // 注意の1行・知らせは、新しく出たものだけ 4px 下から出す
     const notes = new Set();
     root.querySelectorAll('.note, .status, [role=status]').forEach((n) => {
@@ -1529,6 +1545,69 @@ ${sel}${marks(W, H)}</svg>`);
       }
       lastConfirm = S.confirmDel;
     }
+  }
+  // 置き方の絵の動き（入ったとき・タブを切り替えたときに1回だけ。くり返さない）：
+  // ①場面がふわっと出る → ②スマホが位置へすべって入る → ③寸法線（客席は床の目盛り）が伸びる → ④音の波が2〜3本、順に出て、薄く残る。
+  // 録音から戻ったときは動かさない（同じ画面を見たばかりなので）。動きの途中で画面を描き直したときは、続きから動かす
+  const IL = { swapLead: 100, total: 1300 };
+  let ilT0 = -1e9, ilKind = null, ilSwap = false;
+  let ilPending = false;
+  function illustMotion(modeChanged, prevMode) {
+    const box = root.querySelector('[data-illust]');
+    const sw = S.illustSwap; S.illustSwap = null;
+    if (!box) return;
+    if (!box.firstElementChild) {     // 箱の大きさがまだ決まっていない（読み込みの途中など）：描けたときに始める（illustDrawn）
+      ilPending = !!sw || (modeChanged && prevMode !== 'rec');
+      return;
+    }
+    ilPending = false;
+    const now = performance.now();
+    if (sw) {
+      ilT0 = now; ilKind = S.place; ilSwap = !!sw.old;
+      if (sw.old) swapIllust(box, sw.old, sw.dir);
+      playIllust(box, { delay: ilSwap ? IL.swapLead : 0, skipScene: ilSwap });
+      return;
+    }
+    if (modeChanged) {
+      if (prevMode === 'rec') return;
+      ilT0 = now; ilKind = S.place; ilSwap = false;
+      playIllust(box, {});
+      return;
+    }
+    if (ilKind === S.place && now - ilT0 < IL.total) playIllust(box, { delay: ilSwap ? IL.swapLead : 0, skipScene: ilSwap, since: now - ilT0 });
+  }
+  // 絵を描き直したとき（箱の大きさが決まった・変わった）：待っていた入りの動きを始めるか、動きの途中なら続きから動かす
+  function illustDrawn(box) {
+    if (S.mode !== 'idle') return;
+    const now = performance.now();
+    if (ilPending) { ilPending = false; ilT0 = now; ilKind = S.place; ilSwap = false; playIllust(box, {}); return; }
+    if (ilKind === S.place && now - ilT0 < IL.total) playIllust(box, { delay: ilSwap ? IL.swapLead : 0, skipScene: ilSwap, since: now - ilT0 });
+  }
+  function playIllust(box, { delay = 0, since = 0, skipScene = false } = {}) {
+    const svg = box.querySelector('svg:not(.il-old)'); if (!svg) return;
+    const q = (s) => svg.querySelector(s);
+    const go = (el, frames, o) => { const a = M.anim(el, frames, o); if (a && since) a.currentTime = since; return a; };
+    if (!skipScene) {
+      go(q('.il-scene'), [{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { dur: 250, delay });
+      go(q('.il-labels'), [{ opacity: 0 }, { opacity: 1 }], { dur: 250, delay: delay + 350 });
+    }
+    go(q('.il-phone'), [{ opacity: 0, transform: 'translateX(28px)' }, { opacity: 1, transform: 'none' }], { dur: 350, delay: delay + 150, easing: 'out' });
+    go(q('.il-dim'), [{ opacity: 0, transform: 'scaleX(0)' }, { opacity: 1, transform: 'none' }], { dur: 300, delay: delay + 450, easing: 'out' });
+    svg.querySelectorAll('.il-wave').forEach((w) => {
+      const i = +w.dataset.i;
+      go(w, [{ opacity: 0, transform: 'scale(0.8)' }, { opacity: 1, transform: 'scale(1)', offset: 0.55 }, { opacity: 0.5, transform: 'none' }], { dur: 320, delay: delay + 700 + i * 70, easing: 'out' });
+    });
+  }
+  // タブを切り替えたとき：前の絵は選んだタブの向きへ送り出され、新しい絵が反対から入る
+  function swapIllust(box, old, dir) {
+    const W = box.clientWidth, svg = box.firstElementChild, d = M.ms('illust-swap');
+    old.classList.add('il-old'); old.removeAttribute('data-kind');
+    box.appendChild(old);
+    old.style.transform = `translateX(${-dir * W}px)`;          // 動き終わったあとも外にいる（すぐ外す）
+    const a = M.anim(old, [{ opacity: 1, transform: 'translateX(0px)' }, { opacity: 1, transform: `translateX(${-dir * W}px)` }], { dur: d, easing: 'in-out' });
+    M.anim(svg, [{ opacity: 1, transform: `translateX(${dir * W}px)` }, { opacity: 1, transform: 'translateX(0px)' }], { dur: d, easing: 'in-out' });
+    const done = () => old.remove();
+    if (!a) done(); else a.finished.then(done, done);
   }
   function pageIn(since) {
     const set = (a) => { if (a && since) a.currentTime = since; };
@@ -1740,6 +1819,8 @@ ${sel}${marks(W, H)}</svg>`);
         const next = name.slice(6);
         if (S.mode !== 'idle' || S.place === next) return;
         const old = root.querySelector('.place-tabs .src-ind'), from = old ? getComputedStyle(old).transform : 'none';
+        const oldSvg = root.querySelector('[data-illust] svg');
+        S.illustSwap = { old: oldSvg && !M.reduced() ? oldSvg.cloneNode(true) : null, dir: next === 'amp' ? 1 : -1 };
         S.place = next; savePlace(); S.status = ''; S.held = null; S.info = ''; S.cue = null;
         render();
         // 下線は前の位置から新しいタブへすべる（作り直した線を、前の位置から動かす）。見出しは下から入る
@@ -1929,7 +2010,6 @@ ${sel}${marks(W, H)}</svg>`);
   });
   // 画面にふれた最初の機会に、止まっていた音の処理を動かす（Chrome の自動再生の決まり）
   root.addEventListener('pointerdown', (ev) => {
-    lastPtr = { x: ev.clientX, y: ev.clientY, t: performance.now() };
     if (isDeep(S.mode) && !hasMark()) setTimeout(() => syncHistory(S.mode), 0);     // ふれたあとなら、戻るで飛ばされない
     if (!micWaiting()) return;
     Promise.resolve(S.engine.resume()).then(() => { if (S.mode === 'idle') { drawWait(); drawMeter(); } }).catch(() => {});

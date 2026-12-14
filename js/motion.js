@@ -14,7 +14,7 @@ export function ms(name) {
   const n = parseFloat(v);
   return (cache[name] = Number.isFinite(n) ? (/ms$/.test(v) ? n : n * 1000) : 200);
 }
-// 曲線。'out'・'in-out'・'linear'
+// 曲線。'out'・'in-out'・'drawer'・'linear'
 export function ease(name) {
   if (name === 'linear') return 'linear';
   const k = 'e:' + name;
@@ -102,27 +102,53 @@ function restoreScroll(g) {
   if (!g || !g._tops) return;
   g._boxes.forEach((e, i) => { if (g._tops[i]) e.scrollTop = g._tops[i]; });
 }
-const circle = (r, x, y) => `circle(${Math.round(r)}px at ${Math.round(x)}px ${Math.round(y)}px)`;
-const far = (x, y) => Math.ceil(Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))) + 2;
-
-// 丸く広がる切り替え（circular reveal）：新しい画面（root）を、押した点から丸く広げる。前の画面の写しは下に置く
-export function reveal(root, ghost, x, y) {
+// 録音の始まりと終わり：朱の画面が、上から幕のように開く／入ってきた上へ閉じる（12/14）。
+// 中身（秒数・止めるボタン）は最後の位置に置いたまま動かさず、画面を clip-path の inset で上から開く。押す所が指の下を通り過ぎないため、
+// 止めるボタンは幕が届いたときから押せる（それまでに同じ位置を押しても、clip の外なので何も起きない。誤って2度押ししても止まらない）。
+// 動いている途中で反対の動きが始まったら、いまの開き具合から向きを変える。
+let curtain = null;   // { el, anim } いま動いている幕
+const insetB = (p) => `inset(0px 0px ${(Math.round(p * 10) / 10)}% 0px)`;
+function curtainOpen(el) {      // いま開いている割合（0〜1。下側の inset から）
+  try {
+    const c = getComputedStyle(el).clipPath, m = /inset\(([^)]*)\)/.exec(c || '');
+    if (!m) return 1;
+    const v = m[1].trim().split(/\s+/), b = v.length >= 3 ? v[2] : v[0];
+    const n = parseFloat(b); if (!Number.isFinite(n)) return 1;
+    return /%$/.test(b) ? 1 - n / 100 : 1 - n / (el.clientHeight || innerHeight);
+  } catch (e) { return 1; }
+}
+function stopCurtain() {
+  if (!curtain) return null;
+  const c = curtain; curtain = null;
+  const open = c.anim && c.anim.playState !== 'finished' ? curtainOpen(c.el) : null;
+  if (c.anim) c.anim.cancel();
+  return open;
+}
+// 始まり：新しい画面（root。録音中の朱）を、上から下へ開く。前の画面の写しは下に置く。
+// すべり込む感じを残すため、見出しと秒数だけ少し上から下りる（止めるボタンは動かさない）
+export function reveal(root, ghost) {
+  const open = stopCurtain();
   if (!ghost) { anim(root, [{ opacity: 0 }, { opacity: 1 }], { dur: 120 }); return null; }
   ghost.classList.add('under');
   root.after(ghost); restoreScroll(ghost);
-  const a = anim(root, [{ clipPath: circle(0, x, y) }, { clipPath: circle(far(x, y), x, y) }], { dur: ms('reveal'), easing: 'in-out' });
-  const done = () => ghost.remove();
-  if (!a) done(); else a.finished.then(done, done);
+  const from = open !== null && open > 0 && open < 1 ? open : 0;
+  const d = ms('reveal');
+  const a = anim(root, [{ clipPath: insetB((1 - from) * 100) }, { clipPath: insetB(0) }], { dur: d, easing: 'drawer' });
+  root.querySelectorAll(':scope > .hd, :scope > .rec-what, :scope > .rec-time').forEach((el) => anim(el, [{ opacity: 0.4, transform: 'translateY(-16px)' }, { opacity: 1, transform: 'none' }], { dur: d, easing: 'drawer' }));
+  const done = () => { ghost.remove(); if (curtain && curtain.anim === a) curtain = null; };
+  if (!a) done(); else { curtain = { el: root, anim: a }; a.finished.then(done, done); }
   return a;
 }
-// 朱が引く：前の画面（録音中）の写しを上に置き、押した点へ丸く縮める。下の新しい画面はその間も押せる
-export function recede(root, ghost, x, y) {
-  if (!ghost) return null;
+// 終わり：録音中の画面の写しを上に置き、下から上へ閉じる（入ってきた上へ戻る）。下の新しい画面はその間も押せる
+export function recede(root, ghost) {
+  const open = stopCurtain();
+  if (!ghost) { anim(root, [{ opacity: 0 }, { opacity: 1 }], { dur: 120 }); return null; }
   ghost.classList.add('over');
   root.after(ghost); restoreScroll(ghost);
-  const a = anim(ghost, [{ clipPath: circle(far(x, y), x, y) }, { clipPath: circle(0, x, y) }], { dur: ms('recede'), easing: 'in-out' });
-  const done = () => ghost.remove();
-  if (!a) done(); else a.finished.then(done, done);
+  const from = open !== null && open > 0 && open < 1 ? open : 1;
+  const a = anim(ghost, [{ clipPath: insetB((1 - from) * 100) }, { clipPath: insetB(100) }], { dur: ms('recede'), easing: 'drawer' });
+  const done = () => { ghost.remove(); if (curtain && curtain.anim === a) curtain = null; };
+  if (!a) done(); else { curtain = { el: ghost, anim: a }; a.finished.then(done, done); }
   return a;
 }
 

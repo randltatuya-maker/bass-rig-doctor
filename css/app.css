@@ -12,6 +12,7 @@
   /* 動き：長さと曲線はここだけで決める（js/motion.js もここを読む）。はずみ（行き過ぎて戻る動き）は使わない */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);   /* 幕・引き出し（録音の始まりと終わり） */
   --dur-press: 120ms;     /* 押した反応 */
   --dur-swap: 150ms;      /* 文字の入れ替え */
   --dur-sel: 200ms;       /* 選択の印が刷られる */
@@ -22,8 +23,9 @@
   --dur-paper: 250ms;     /* 図：紙白の版 */
   --dur-print: 500ms;     /* 図：青の版が左から刷られる */
   --dur-tick: 500ms;      /* 数字が数え上がる・バーが伸びる */
-  --dur-reveal: 450ms;    /* 録音の始まり：朱が丸く広がる */
-  --dur-recede: 320ms;    /* 止めたとき：朱が引く */
+  --dur-reveal: 400ms;    /* 録音の始まり：朱の幕が上から降りる */
+  --dur-recede: 350ms;    /* 止めたとき：朱の幕が上へ戻る */
+  --dur-illust-swap: 280ms; /* 置き方の絵：タブを切り替えたときの入れ替え */
   --dur-pulse: 300ms;     /* 「◯◯だけ聴く」の脈（1回） */
   --dur-breathe: 800ms;   /* 帯だけ聴いている間の破線（片道） */
   --dur-stagger-row: 50ms;   /* 行・札を順に出すずれ */
@@ -307,23 +309,36 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
 }
 
 /* 置く前の画面は、高さが足りないとき（PC の低いウィンドウ、小さいスマホ）に中身を押し縮めない。入りきらない分は縦に送る */
-:is(#app, .screen-ghost).idle { overflow-y: auto; }
+:is(#app, .screen-ghost).idle { overflow-y: auto; overflow-x: hidden; }
 :is(#app, .screen-ghost).idle > * { flex-shrink: 0; }
 :is(#app, .screen-ghost).idle .live { min-height: 148px; }
 /* 送っても、録るボタンはいつも下に見えている（とても低い画面を除く） */
 @media (min-height: 561px) {
   /* 帯の地を画面の下端まで伸ばす（下のすき間から、送られた中身が半分だけ見えないように） */
   :is(#app, .screen-ghost).idle { padding-bottom: 0; }
-  :is(#app, .screen-ghost).idle .foot { position: sticky; bottom: 0; z-index: 2; background: var(--ground); padding-top: 8px; margin-top: 16px; padding-bottom: max(16px, env(safe-area-inset-bottom));
-    box-shadow: -100vw 0 0 var(--ground), 100vw 0 0 var(--ground);   /* 帯の地を左右にも伸ばす（図の端の目印が、帯の横から見えないように） */ }
+  :is(#app, .screen-ghost).idle .foot { position: sticky; bottom: 0; z-index: 2; background: var(--ground); padding-top: 8px; margin-top: 16px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+  /* 帯の地を画面の左右の端まで伸ばす（図の端の目印が、帯の横から見えないように）。影ではなく地の板にする（12/14：影では目印が透けて見えた） */
+  :is(#app, .screen-ghost).idle .foot::before { content: ''; position: absolute; top: 0; bottom: 0; left: calc(50% - 50vw); width: 100vw; background: var(--ground); z-index: -1; }
 }
 /* 幅のとても狭いスマホ（320px など）：タブと下のボタンの文字が2行に折れないように詰める */
 @media (max-width: 340px) {
   .src-tabs button { font-size: 12px; gap: 4px; }
+  .place-tab .pl-aim { font-size: 11px; }
+  .place-tab .pl-name { font-size: 14px; }
   .foot2 .btn-line { font-size: 12px; padding: 0 4px; gap: 4px; }
 }
 
 /* とても低い画面（スマホの横向きなど）：録音中は飾りを省いて「止める」を必ず画面に入れる。ほかの画面は縦に送れるようにする */
+/* 高さ 601〜760px：絵の下の見出しは出さない（絵とタブの一言と録るボタンで伝わる。手順の行を録るボタンの帯より上に見せるため）。
+   読み上げ用の見出しは、置く前の画面の上の帯の名前（.brand に role="heading"）が受け持つ */
+@media (min-height: 601px) and (max-height: 760px) {
+  :is(#app, .screen-ghost).idle .idle-lead { display: none; }
+}
+/* 高さ 600px 以下：置き方の絵を省く（代わりに見出しが出る。要点は録るボタンの下の案内に残っている）。
+   561〜600px で絵を出すと、アンプの前で音量の行が録るボタンの帯の後ろに入るため（検証役15回目） */
+@media (max-height: 600px) {
+  .illust { display: none; }
+}
 @media (max-height: 560px) {
   :is(#app, .screen-ghost) { overflow-y: auto; }
   :is(#app, .screen-ghost) > * { flex-shrink: 0; }
@@ -347,8 +362,39 @@ div.src-tab { display: flex; align-items: center; gap: 8px; cursor: default; }
 
 /* ---- アンプの前で確かめる ---- */
 /* 置く前の画面の切り替え（客席／アンプの前）。見た目は聴く録音のタブと同じ */
+/* 2行：1行目は名前、2行目は小さく目的。どちらも途中で折れない */
 .place-tabs { flex: none; margin-top: 4px; }
-.place-tab { justify-content: center; font-size: 15px; }
+.place-tab { flex-direction: column; justify-content: center; align-items: center; gap: 0; height: 56px; padding: 0 2px; }
+.place-tab .pl-name { font-size: 15px; line-height: 1.3; white-space: nowrap; }
+.place-tab .pl-aim { font-size: 12px; line-height: 1.4; font-weight: 500; white-space: nowrap; }
+.place-tab[aria-pressed="true"] .pl-aim { color: var(--paper); }
+
+/* 置き方の絵（js/illust.js）。高さは客席・アンプの前で同じ（切り替えても下の物が動かない） */
+.illust { position: relative; flex: none; height: 148px; margin-top: 12px; overflow: hidden; }
+.illust > svg { position: absolute; left: 0; top: 0; }
+.il-svg text { font-family: var(--jp); font-weight: 500; }
+.il-svg .il-n { font-family: var(--num); font-weight: 700; }
+.il-svg .il-wave { opacity: 0.5; }
+/* 見出しは絵の下に1行で（収まらない狭い画面だけ「、」の後ろで折る：ui.js fitLead） */
+:is(#app, .screen-ghost).idle .idle-lead { font-size: clamp(24px, calc((100vw - 32px) / 13.4), 28px); margin-top: 12px; }
+.idle-lead .ln { white-space: nowrap; }
+/* 低い画面では絵を小さくする。上の .illust の決まりより後ろに書くこと（前に書くと、同じ強さなので 148px に上書きされて効かない） */
+@media (max-height: 800px) {
+  .illust { height: 132px; margin-top: 8px; }
+}
+@media (max-height: 680px) {
+  .illust { height: 116px; }
+}
+/* 名前の欄に入力するとき：見える所まで送られた欄が、下に貼り付けた録るボタンの帯の後ろに入らないようにする（帯の高さより大きめにあける） */
+@media (min-height: 561px) {
+  :is(#app, .screen-ghost).idle { scroll-padding-bottom: 220px; }
+}
+:is(#app, .screen-ghost).idle .graph-box { min-height: 80px; }
+/* 高さ 620px 以下：図を少し低くして、音量の行を録るボタンの帯より上に出す（アンプの前の 600px で、音量の行が帯で切れたため。検証役14回目） */
+@media (max-height: 620px) {
+  :is(#app, .screen-ghost).idle .graph-box { min-height: 60px; }
+  :is(#app, .screen-ghost).idle .live { min-height: 124px; }     /* 図と音量のまとまりの最小の高さ（ふだんは 148px） */
+}
 .venue.wide > span { width: 84px; }
 /* 知らせの1行（注意ではないので朱を使わない） */
 .info { margin-top: 8px; padding-left: 12px; border-left: 2px solid var(--paper); font-size: 13px; line-height: 1.6; color: var(--paper); flex: none; }
