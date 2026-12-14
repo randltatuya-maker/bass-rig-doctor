@@ -7,4 +7,6 @@ python3 tests/ui/ui_test.py || exit 1
 python3 tests/ui/amp_test.py || exit 1
 python3 tests/ui/motion_test.py || exit 1
 # 置き方の絵・録音の始まりと終わりの幕・目的の一言・置く前の画面の収まり（ILLUST GATE。12/14 の追加）
-python3 tests/ui/illust_test.py
+python3 tests/ui/illust_test.py || exit 1
+# 結果の画面の帯の左の「戻る」ボタン（BACK GATE。12/15 の追加）
+python3 tests/ui/back_test.py

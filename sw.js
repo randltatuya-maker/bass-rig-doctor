@@ -1,5 +1,5 @@
 // sw.js：tools/make_sw.py が作る。手で書き換えない。
-const VERSION = 'e5b93debba96';
+const VERSION = '1a3422ffd68e';
 const CACHE = 'brd-kyakuseki-' + VERSION;
 const FILES = [
   "./",

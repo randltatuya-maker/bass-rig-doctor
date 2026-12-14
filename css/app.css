@@ -91,6 +91,10 @@ svg { display: block; }
 .hd-sub > span { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; }
 :is(#app, .screen-ghost).rec .hd-sub { color: var(--ground); }
 .hd-btn { height: 44px; padding: 0 12px; border: 1.5px solid var(--line); font-size: 13px; flex: none; }
+/* 結果の画面の帯の左の「戻る」。狭い画面では矢印だけ（44px 四方）。広い画面では言葉も添える */
+.hd-back { display: flex; align-items: center; justify-content: center; gap: 4px; min-width: 44px; padding: 0 8px; }
+.hd-back-t { display: none; }
+@media (min-width: 440px) { .hd-back { padding: 0 12px 0 8px; } .hd-back-t { display: inline; } }
 
 /* 大きな1文 */
 .lead { font-size: 40px; font-weight: 900; line-height: 1.2; flex: none; }

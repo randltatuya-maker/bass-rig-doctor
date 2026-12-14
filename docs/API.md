@@ -239,3 +239,11 @@ export const ILLUST_LABEL = { seat, amp }               // 読み上げ用の置
   - タブの切り替え（`swapIllust`）：前の絵の写し（.il-old）が選んだタブの向きへ送り出され（客席→アンプの前は左へ、逆は右へ）、新しい絵が反対から入る（`--dur-illust-swap` 280ms、ease-in-out）。そのあと②〜④（100ms 後から）。箱は overflow: hidden
   - 動きを減らす設定：送り出さず、opacity だけ 150ms 以内・遅らせない（motion.js の anim の決まり）
 - 試験：tests/ui/illust_test.py（ILLUST GATE。tests/ui/run.sh の最後）。shots/illust_*.png・motion_rec_*.png。ui_test.py の CHECK_JS は、明暗差を測る点が不透明な貼り付けた帯の後ろに隠れているときは測らない（amp_test.py と同じ決まりにそろえた。測らなかった点の数を状態ごとの1行に出す）
+
+## 追加：結果の画面の帯の左の「戻る」ボタン（12/15）
+- 結果の画面（客席・アンプの前）の帯の左に `[data-act=hd-back]`（`hdBackHtml(r)`）。押すと `onBack()`＝端末の「戻る」と同じ動き
+  - 録った結果（r.live）：最初の画面へ。まだ記録に残していなければ、1回目は注意（「まだ記録に残していません。もう一度戻ると…」）だけ出し、2回目で結果と録音を捨てて戻る
+  - 一覧から開いた記録：記録の一覧へ。持ち帰った結果：閉じて元の画面へ
+- 読み上げ用の名前（aria-label）は行き先で変わる：「最初の画面に戻る」「記録の一覧に戻る」「この結果を閉じる」
+- 見た目：44px 四方の矢印。幅 440px 以上の画面では、矢印の横に言葉（最初へ／一覧へ／閉じる）も出す（狭い画面で出すと、帯の2行が読めなくなるため）
+- 試験：tests/ui/back_test.py（BACK GATE）

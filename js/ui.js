@@ -83,6 +83,7 @@ const refLabel = (ref) => (ref ? (ref.name || `${shortDate(ref.date)}の記録`)
 
 // 小さな絵（文字ではない）
 const ICON = {
+  back: '<svg class="icon" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M11.5 3 L5.5 9 L11.5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter"/></svg>',
   dot: (fill) => `<svg class="icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="${fill}"/></svg>`,
   play: '<svg class="icon" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2 L16 9 L4 16 Z" fill="currentColor"/></svg>',
   stop: (n = 18) => `<svg class="icon" width="${n}" height="${n}" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" fill="currentColor"/></svg>`,
@@ -843,9 +844,15 @@ ${liveHtml()}
   }
   // 比べる相手がない結果には判定がないので、とても小さい音の注意は「形は不確か」の文にする
   function ampNotes(r) { return r.tone ? r.tone.notes : takeNotes(r.take, 'cur').map((n) => (n === 'cur_quiet' ? 'cur_quiet_shape' : n)); }
+  // 結果の画面の帯の左のボタン：端末の「戻る」と同じ動き（onBack）。録った結果なら最初の画面へ（まだ残していなければ、1回目は注意だけ）、
+  // 一覧から開いた記録なら一覧へ、持ち帰った結果なら元の画面へ。言葉は、広い画面でだけ添える（狭い画面では帯の2行が読めなくなるため）
+  function hdBackHtml(r) {
+    const to = r && r.source === 'list' ? ['記録の一覧に戻る', '一覧へ'] : (r && r.source === 'shared' ? ['この結果を閉じる', '閉じる'] : ['最初の画面に戻る', '最初へ']);
+    return `<button type="button" class="hd-btn hd-back" data-act="hd-back" aria-label="${to[0]}" title="${to[0]}">${ICON.back}<span class="hd-back-t" aria-hidden="true">${to[1]}</span></button>`;
+  }
   function renderResultAmp(r) {
     const L = ampLead(r);
-    return `<header class="hd"><div class="brand">アンプ前チェック</div>${headerSub(resultSubLine(r))}</header>
+    return `<header class="hd">${hdBackHtml(r)}<div class="brand">アンプ前チェック</div>${headerSub(resultSubLine(r))}</header>
 <div class="res-scroll res-amp" data-scroll-y>
   <h1 class="lead amp-lead" data-fit-lead>${L.lead.split('<br>').map((l) => `<span class="ln">${l}</span>`).join('')}</h1>
   <p class="lead-sub phrase">${L.sub}</p>
@@ -863,7 +870,7 @@ ${footHtml(r)}`;
   function renderResult() {
     if (isAmpRes(S.res)) return renderResultAmp(S.res);
     const r = S.res, cmp = r.comparison, L = leadHtml(cmp);
-    const head = `<header class="hd"><div class="brand">${brandName()}</div>${headerSub(resultSubLine(r))}<button type="button" class="hd-btn" data-act="view">${S.view === 'B' ? '図で見る' : '言葉で見る'}</button></header>`;
+    const head = `<header class="hd">${hdBackHtml(r)}<div class="brand">${brandName()}</div>${headerSub(resultSubLine(r))}<button type="button" class="hd-btn" data-act="view">${S.view === 'B' ? '図で見る' : '言葉で見る'}</button></header>`;
     if (S.view === 'B') {
       const rows = cmp.bands.map((b, i) => `<button type="button" class="band-row" aria-pressed="${i === S.sel}" data-act="sel" data-i="${i}" data-verdict="${b.verdict}">
   <span class="nm"><b>${esc(b.name)}</b><span class="num">${hzText(b.lo)}–${hzText(b.hi)}</span></span>
@@ -1855,6 +1862,7 @@ ${sel}${marks(W, H)}</svg>`);
       }
       case 'stop': return stopTake();
       case 'list': S.returnTo = S.mode; S.status = ''; S.confirmDel = null; S.items = await listSessions(); return setMode('list');
+      case 'hd-back': return onBack();     // 結果の画面の帯の左のボタン（端末の「戻る」と同じ）
       case 'back':
         S.status = ''; S.afterSave = null;
         if (S.mode === 'pick') return (S.returnTo === 'result' && S.res) ? setMode('result') : startIdle();
