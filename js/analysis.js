@@ -15,7 +15,13 @@ export const THRESH = { front: 3, mixed: 10 };
 export const VERDICT_KANJI = { front: '前', mixed: '混', buried: '埋' };
 export const VERDICT_WORD = { front: '前に出ている', mixed: '混ざっている', buried: '埋もれている' };
 
-const CLIP_LEVEL = 0.985;
+// 割れ＝波の頭が天井（マイクの通り道で表せるいちばん大きな値。±1）に当たった所。天井の手前で止まった大きな音は割れではない。
+// 12/21 まで 0.985 で見ていた。スマホが入る音を持ち上げる機種では、割れていない音でも印が点いた（Android の実機での報告）。
+// 0.999 は、端末に Int16（±32767）で残して戻した録音でも天井が 1.0 になることに、丸めの分の余裕を見た値
+export const CLIP_LEVEL = 0.999;
+// 天井に当たったサンプルがこの割合を超えたら「割れていた」。録音全体の注意も、録音中の印（直近 0.5 秒）も同じ割合で見る
+export const CLIP_RATIO = 0.001;
+export const isClipSample = (v) => v >= CLIP_LEVEL || v <= -CLIP_LEVEL;
 const GATE_DB = 20;        // 大きい枠からこの範囲の枠だけを平均に使う
 const EPS = 1e-20;
 
@@ -105,7 +111,7 @@ export function toPoints(p, sampleRate, n) {
 export function analyzeTake(pcm, sampleRate) {
   const n = fftSizeFor(sampleRate), hop = n >> 1, len = pcm.length;
   let peak = 0, sq = 0, clipped = 0;
-  for (let i = 0; i < len; i++) { const a = Math.abs(pcm[i]); if (a > peak) peak = a; sq += pcm[i] * pcm[i]; if (a >= CLIP_LEVEL) clipped++; }
+  for (let i = 0; i < len; i++) { const a = Math.abs(pcm[i]); if (a > peak) peak = a; sq += pcm[i] * pcm[i]; if (a >= CLIP_LEVEL) clipped++; }   // isClipSample と同じ
   const starts = [];
   if (len <= n) starts.push(0); else for (let s = 0; s + n <= len; s += hop) starts.push(s);
   // 枠ごとの大きさ
@@ -147,9 +153,43 @@ export function analyzeTake(pcm, sampleRate) {
   };
 }
 
+// 録音の中で、天井に当たったサンプルの割合（analyzeTake の clipRatio と同じ数え方）。記録を開いたとき、端末にある録音から測り直すのに使う
+export function clipRatioOf(pcm) {
+  if (!pcm || !pcm.length) return 0;
+  let n = 0;
+  for (let i = 0; i < pcm.length; i++) if (isClipSample(pcm[i])) n++;
+  return n / pcm.length;
+}
+
+// 録音中の割れの見張り（engine.js が使う）。直近 winSec 秒に受け取った音のうち、天井に当たったサンプルを数える。
+//   push(chunk)：届いた音の塊を渡す（届いた順に）。total：これまでに受け取ったサンプルの数
+//   ignoreUntil(at)：受け取ったサンプルの数が at になるまでの所は数えない（録るボタンを押した指がスマホを叩く音のため）。それまでの数は捨てる
+//   clipping()：直近 winSec 秒の中で、天井に当たったサンプルが CLIP_RATIO を超えたか
+export function createClipWatch(sampleRate, winSec = 0.5) {
+  const win = Math.max(1, Math.round(winSec * sampleRate));
+  let total = 0, from = -Infinity, hits = [];      // hits：[{ at：その塊を受け取り終えた位置, n：数 }]
+  const w = {
+    push(x) {
+      let n = 0;
+      for (let i = 0; i < x.length; i++) if (total + i >= from && isClipSample(x[i])) n++;
+      total += x.length;
+      if (n) hits.push({ at: total, n });
+    },
+    get total() { return total; },
+    ignoreUntil(at) { from = at; hits = []; },
+    count() {
+      while (hits.length && hits[0].at <= total - win) hits.shift();
+      let s = 0; for (const h of hits) s += h.n;
+      return s;
+    },
+    clipping() { return w.count() > CLIP_RATIO * win; },
+  };
+  return w;
+}
+
 // 音量の言葉の境目（dBFS）。画面の音量計と、録音を受け取るかどうかの両方で使う。どれも仮の値で、実機で決め直す
-//  floor＝音量計のいちばん下／quiet＝これより小さいと「小さい」／loudPeak＝ピークがこれ以上で「大きすぎる」
-export const LEVELS = { floor: -60, quiet: -45, loudPeak: -1 };
+//  floor＝音量計のいちばん下／quiet＝これより小さいと「小さい」。「大きすぎる」は割れ（clipping）のときだけ（12/22。ピーク −1dBFS では出さない）
+export const LEVELS = { floor: -60, quiet: -45 };
 // 録音そのものが比べる材料にならないとき（判定を出さずに録り直してもらう）
 // 'silent'＝演奏が録れていない（マイクが切れている・ふさがっている・別のアプリに取られた、または鳴っていない）
 //           内蔵マイクは静かな部屋でも小さな雑音を拾うので、「まったくの 0」ではなく音量で見る。
@@ -186,8 +226,8 @@ export function compareTakes(solo, band) {
   // とても小さい音のまま使ったとき（判定は不確か）。いちばん先に出す
   if (!(solo.loudDb > SILENT_LOUD_DB)) notes.push('solo_quiet');
   if (!(band.loudDb > SILENT_LOUD_DB)) notes.push('band_quiet');
-  if (solo.clipRatio > 0.001) notes.push('solo_clipped');
-  if (band.clipRatio > 0.001) notes.push('band_clipped');
+  if (solo.clipRatio > CLIP_RATIO) notes.push('solo_clipped');
+  if (band.clipRatio > CLIP_RATIO) notes.push('band_clipped');
   if (solo.lowReliable === false) notes.push('low_unreliable');
   if (solo.usedSeconds < 3) notes.push('solo_short');
   if (band.usedSeconds < 5) notes.push('band_short');
@@ -212,7 +252,7 @@ export function takeNotes(a, prefix) {
   const out = [];
   if (!a) return out;
   if (!(a.loudDb > SILENT_LOUD_DB)) out.push(prefix + '_quiet');
-  if (a.clipRatio > 0.001) out.push(prefix + '_clipped');
+  if (a.clipRatio > CLIP_RATIO) out.push(prefix + '_clipped');
   if (a.lowReliable === false) out.push(prefix + '_low');
   if (a.usedSeconds < TONE_SHORT_SEC) out.push(prefix + '_short');
   return out;

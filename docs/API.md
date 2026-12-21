@@ -20,7 +20,7 @@ export function analyzeTake(pcm /*Float32Array, mono*/, sampleRate) // → TakeA
 //   duration: number,          // 秒（全体）
 //   usedSeconds: number,       // 実際に平均に使った秒数（弾いていない時間は除く）
 //   rmsDb: number, peakDb: number,   // dBFS
-//   clipRatio: number,         // 0..1 割れていたサンプルの割合（|x| >= 0.985）
+//   clipRatio: number,         // 0..1 割れていたサンプルの割合（|x| >= CLIP_LEVEL＝0.999、天井に当たった所。12/22 まで 0.985）
 //   spectrum: Float32Array(N_POINTS), // 各点の大きさ(dB)。Welch 法の平均パワー
 //   bandDb: number[5],         // BANDS の順。帯のパワーの合計(dB)
 //   lowReliable: true | false | null, // 土台(40–80Hz)が雑音より十分大きく拾えたか。判断できなければ null
@@ -36,7 +36,7 @@ export function compareTakes(solo /*TakeAnalysis*/, band /*TakeAnalysis*/) // �
 //     // verdict: 'front' (gapDb<=THRESH.front) | 'mixed' (<=THRESH.mixed) | 'buried'
 //     // share: 0..1 = 10^(-max(gapDb,0)/20)（バンド全体に対してベース単体が占める割合・振幅比）
 //   worst: number | null,   // buried の中で gapDb が最大の帯の番号。buried がなければ null
-//   notes: string[],        // 'solo_clipped' | 'band_clipped'（clipRatio > 0.001）| 'low_unreliable'（solo.lowReliable===false）
+//   notes: string[],        // 'solo_clipped' | 'band_clipped'（clipRatio > CLIP_RATIO＝0.001）| 'low_unreliable'（solo.lowReliable===false）
 //                           // | 'solo_short'（solo.usedSeconds < 3）| 'band_short'（band.usedSeconds < 5）
 // }
 export const VERDICT_KANJI = { front: '前', mixed: '混', buried: '埋' };
@@ -52,7 +52,7 @@ export function createEngine() // → Engine
 //                   // 失敗は Error に code を付けて投げる：'denied' | 'nodevice' | 'insecure'（https でない）| 'unknown'
 //   close(),
 //   on(event, cb),  // → 解除する関数。
-//     // 'level' 約12回/秒：{ rmsDb, peakDb, clipping /*直近0.5秒に割れあり*/, spectrum /*Float32Array(N_POINTS) dB。直近約1秒*/ }
+//     // 'level' 約12回/秒：{ rmsDb, peakDb, clipping /*直近0.5秒で天井に当たったサンプルが CLIP_RATIO を超えた。録り始めて 0.3 秒の間と、録る前の音は数えない*/, spectrum /*Float32Array(N_POINTS) dB。直近約1秒*/ }
 //     // 'play'：{ playing: boolean, kind: 'solo'|'band'|null, bandId: string|null }
 //     //   鳴り始めた知らせ（playing:true）には、さらに { duration /*秒*/, offset /*秒。実際に鳴らし始めた位置*/, loop: { start, end } | null } が付く
 //   startTake(kind /*'solo'|'band'*/),   // 録り始める。open() の後だけ
@@ -247,3 +247,29 @@ export const ILLUST_LABEL = { seat, amp }               // 読み上げ用の置
 - 読み上げ用の名前（aria-label）は行き先で変わる：「最初の画面に戻る」「記録の一覧に戻る」「この結果を閉じる」
 - 見た目：44px 四方の矢印。幅 440px 以上の画面では、矢印の横に言葉（最初へ／一覧へ／閉じる）も出す（狭い画面で出すと、帯の2行が読めなくなるため）
 - 試験：tests/ui/back_test.py（BACK GATE）
+
+
+## 追加：割れの見方と、録った音をファイルにする（2026-12-22）
+```js
+// analysis.js
+export const CLIP_LEVEL = 0.999;      // 割れ＝|x| がこれ以上（天井に当たった所）。天井の手前で止まった大きな音は割れではない
+export const CLIP_RATIO = 0.001;      // 録音全体の注意（*_clipped）と、録音中の印（直近 0.5 秒）の両方で使う割合
+export const isClipSample = (v) => boolean
+export function clipRatioOf(pcm)      // → 天井に当たったサンプルの割合（analyzeTake の clipRatio と同じ数え方）
+export function createClipWatch(sampleRate, winSec = 0.5)
+//   → { push(chunk), total, ignoreUntil(at), count(), clipping() }。engine.js の録音中の印
+// LEVELS から loudPeak を外した。音量計の「大きすぎる」は clipping のときだけ（ピーク −1dBFS では出さない）
+
+// engine.js
+// startTake：ここから 0.3 秒（CLIP_GRACE）と、それより前に受け取った音は、割れの印に数えない（録るボタンを押した指の音）
+// stopTake：録音の頭 0.2 秒・尻 0.25 秒を落とす（押した指の音）。自動で止めた録音は頭だけ。落としたあと 1 秒に満たない録音は落とさない
+// _trim：{ head, tail, minKeep }（確認用）
+
+// wav.js（新）
+export function encodeWav(pcm, sampleRate)   // → Uint8Array（WAV・16bit・モノラル。±1 を越える値は ±1）
+export function safeName(s)                  // ファイルの名前に使える字だけにする
+export function stampOf(ms)                  // → '20261221-2105'
+export function exportList(res)              // → [{ name, pcm, sampleRate }]。アンプの前は1つ（amp_名前_日時.wav）、客席は2つ（seat_会場_日時_solo/band.wav）
+```
+- 画面：結果のスクロールのいちばん下に「録った音をファイルにする」（data-act=export）。録音が端末にあるときだけ。押すと端末の「ダウンロード」へ（2つのときは 0.4 秒あける）。知らせの1行にファイルの名前
+- 記録を開いたとき（一覧から）：端末にある録音から clipRatio を測り直し、割れの注意を出し直す。新しく比べるときも、比べる相手の録音が端末にあれば測り直す

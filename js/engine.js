@@ -1,13 +1,16 @@
 // engine.js：マイクの取り込み・録音・再生（ブラウザ専用）。約束は API.md の Engine。
 // 計算（スペクトル・帯の大きさ）は analysis.js の関数を使う。
-import { analyzeTake, framePower, toPoints, fftSizeFor, BANDS } from './analysis.js';
+import { analyzeTake, framePower, toPoints, fftSizeFor, BANDS, createClipWatch } from './analysis.js';
 
 const MAX_TAKE_SEC = 120;
 const LEVEL_HZ = 12;              // 'level' を流す回数（1秒あたり）
 const SPEC_TAU = 1.0;             // 図の平均の時定数（秒）。直近約1秒の音になる
 const RMS_WIN = 0.25;             // 'level' の rmsDb を測る長さ（秒）
-const CLIP_WIN = 0.5;             // 'clipping' を見る長さ（秒）
-const CLIP_LEVEL = 0.985;         // analysis.js と同じ値
+const CLIP_WIN = 0.5;             // 'clipping' を見る長さ（秒）。割れの基準と割合は analysis.js（CLIP_LEVEL・CLIP_RATIO）
+const CLIP_GRACE = 0.3;           // 録り始めてから、割れを数えない長さ（秒）。録るボタンを押した指がスマホを叩く音は、少し遅れて届く
+// 録音の頭と尻を落とす長さ（秒）。録るボタン・止めるボタンを押した指の音を、計算と聴く音に混ぜない。
+// 落としたあとに TRIM_MIN_KEEP 秒も残らない短い録音は落とさない
+const TRIM_HEAD = 0.2, TRIM_TAIL = 0.25, TRIM_MIN_KEEP = 1;
 const PLAY_PEAK = 0.89;           // 帯だけ聴くときに補ったあとのピークの上限（約 -1dBFS）
 const PLAY_MAX_GAIN_DB = 30;      // 補う量の上限（雑音を持ち上げすぎない）
 const LOOP_MIN = 0.5;             // くり返しの範囲の最小（秒）。これより短い範囲はくり返さない
@@ -35,7 +38,7 @@ export function createEngine() {
   let openInfo = null, opening = null;
   let sr = 48000, fftN = 8192;
   // 直近の音（輪の形のバッファ）
-  let ring = null, ringPos = 0, ringFilled = 0, totalIn = 0, lastClipAt = -Infinity;
+  let ring = null, ringPos = 0, ringFilled = 0, totalIn = 0, clipWatch = null;
   // 図の平均（パワー）
   let specAvg = null, frameBuf = null, levelTimer = null, lastTick = 0;
   // 録音
@@ -72,8 +75,8 @@ export function createEngine() {
       const v = x[i];
       ring[ringPos] = v;
       ringPos = ringPos + 1 === L ? 0 : ringPos + 1;
-      if (v >= CLIP_LEVEL || v <= -CLIP_LEVEL) lastClipAt = totalIn + i;
     }
+    if (clipWatch) clipWatch.push(x);
     totalIn += n;
     lastChunkAt = performance.now();
     ringFilled = Math.min(L, ringFilled + n);
@@ -137,7 +140,7 @@ export function createEngine() {
     const data = {
       rmsDb,
       peakDb: dbOf(peak),
-      clipping: totalIn - lastClipAt <= CLIP_WIN * sr,
+      clipping: clipWatch ? clipWatch.clipping() : false,
       spectrum: toPoints(specAvg, sr, fftN),
     };
     if (force && autoStopFlag) { data.autoStopped = true; autoStopFlag = false; }
@@ -164,7 +167,7 @@ export function createEngine() {
       sr = ctx.sampleRate;
       fftN = fftSizeFor(sr);
       ring = new Float32Array(Math.max(fftN, Math.round(Math.max(1, CLIP_WIN) * sr)));
-      ringPos = 0; ringFilled = 0; totalIn = 0; lastClipAt = -Infinity;
+      ringPos = 0; ringFilled = 0; totalIn = 0; clipWatch = createClipWatch(sr, CLIP_WIN);
       frameBuf = new Float32Array(fftN); specAvg = null; lastTick = 0;
       srcNode = ctx.createMediaStreamSource(stream);
       sink = ctx.createGain(); sink.gain.value = 0;      // 音は出さない（処理を回すためだけにつなぐ）
@@ -211,7 +214,7 @@ export function createEngine() {
     if (capNode && 'onaudioprocess' in capNode) capNode.onaudioprocess = null;
     if (stream) stream.getTracks().forEach((t) => t.stop());
     stream = track = srcNode = capNode = sink = null;
-    ring = null; specAvg = null; openInfo = null;
+    ring = null; specAvg = null; openInfo = null; clipWatch = null;
   }
 
   function close() {
@@ -240,6 +243,7 @@ export function createEngine() {
     if (kind !== 'solo' && kind !== 'band') throw err('badkind', '録音の種類は solo か band です');
     if (ctx.state !== 'running') ctx.resume().catch(() => {});   // 録るボタン（利用者の操作）の中で再開する
     finished = null; autoStopFlag = false; lostSent = false;
+    if (clipWatch) clipWatch.ignoreUntil(clipWatch.total + Math.round(CLIP_GRACE * sr));   // 押した指の音を、割れの印に数えない
     recStartAt = performance.now();
     rec = { kind, chunks: [], samples: 0 };
   }
@@ -252,11 +256,15 @@ export function createEngine() {
   async function stopTake() {
     const r = rec || finished;
     if (!r) throw err('notrecording', '録音していません');
+    const autoStopped = !rec;            // 上限で自動で止めた録音（止めるボタンを押していない）
     rec = null; finished = null;
-    const pcm = new Float32Array(r.samples);
+    let pcm = new Float32Array(r.samples);
     let o = 0;
     for (const c of r.chunks) { pcm.set(c, o); o += c.length; }
     r.chunks = null;
+    // 頭と尻を落とす（押した指の音）。自動で止めた録音は、尻に指の音がないので頭だけ。短い録音は落とさない
+    const head = Math.round(TRIM_HEAD * sr), tail = autoStopped ? 0 : Math.round(TRIM_TAIL * sr);
+    if (pcm.length - head - tail >= Math.round(TRIM_MIN_KEEP * sr)) pcm = pcm.slice(head, pcm.length - tail);
     await new Promise((res) => setTimeout(res, 0));   // 画面を一度描かせてから重い計算へ
     return { kind: r.kind, sampleRate: sr, pcm, analysis: analyzeTake(pcm, sr) };
   }
@@ -402,6 +410,7 @@ export function createEngine() {
 
   // MAX_TAKE_SEC は API.md の約束どおり 120。確認用に書き換えられるよう、録音中はこの値を読む
   const api = { open, close, on, resume, isRunning, startTake, elapsed, stopTake, play, bandInfo, position, stop, MAX_TAKE_SEC,
-    get _lastPlay() { return lastPlay; } };
+    get _lastPlay() { return lastPlay; },
+    _trim: { head: TRIM_HEAD, tail: TRIM_TAIL, minKeep: TRIM_MIN_KEEP } };   // 確認用：録音の頭と尻を落とす長さ
   return api;
 }

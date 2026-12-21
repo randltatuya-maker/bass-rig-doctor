@@ -117,7 +117,12 @@ def run_case(browser, port, mode):
     t = page.evaluate("H.eng.stopTake().then(tk => { H.take = tk; return H.summary(tk); })")
     a = t['a']
     check(t['kind'] == 'band' and t['sampleRate'] == sr, f"Take の kind と sampleRate（{t['kind']}, {t['sampleRate']}）")
-    check(2.6 <= a['duration'] <= 3.4 and t['n'] == round(a['duration'] * sr), f"pcm の長さ（{t['n']} サンプル = {a['duration']:.2f}秒）")
+    # 12/22：録音の頭と尻を落とす（録る・止めるボタンを押した指の音を混ぜない）。落とした分だけ短い
+    trim = page.evaluate('H.eng._trim')
+    cut = (trim or {}).get('head', 0) + (trim or {}).get('tail', 0)
+    check(bool(trim) and abs(cut - 0.45) < 1e-9, f"頭と尻を落とす長さ（{trim}）")
+    check(abs(a['duration'] - (el - cut)) < 0.25 and t['n'] == round(a['duration'] * sr),
+          f"pcm の長さ（{t['n']} サンプル = {a['duration']:.2f}秒。録った {el:.2f}秒 − 落とした {cut:.2f}秒）")
     bd = a['bandDb']
     names = [b['name'] for b in page.evaluate('H.BANDS')]
     print('       bandDb: ' + ' '.join(f'{n}={v:.1f}' for n, v in zip(names, bd)))
@@ -243,7 +248,9 @@ def run_case(browser, port, mode):
     check(bool(auto), "上限で自動停止し、'level' で {autoStopped:true} が流れる")
     check(page.evaluate('H.levels.filter(x => x.autoStopped).length') == 1, '{autoStopped:true} は一度だけ')
     t2 = page.evaluate('H.eng.stopTake().then(H.summary)')
-    check(abs(t2['a']['duration'] - 1.5) < 0.01, f"自動停止した録音の長さ = 上限（{t2['a']['duration']:.3f}秒）")
+    # 自動で止めた録音は、止めるボタンを押していないので頭だけ落とす（12/22）
+    head = (page.evaluate('H.eng._trim') or {}).get('head', 0)
+    check(abs(t2['a']['duration'] - (1.5 - head)) < 0.01, f"自動停止した録音の長さ = 上限 − 頭（{t2['a']['duration']:.3f}秒 / 期待 {1.5 - head:.3f}）")
     page.evaluate('H.eng.MAX_TAKE_SEC = 120')
 
     # 7) close

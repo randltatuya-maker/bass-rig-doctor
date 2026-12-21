@@ -1,12 +1,13 @@
 // ui.js：1画面のまま状態が切り替わる画面。約束は API.md の「画面」の節。
 // 画面に出す数値は analysis.js の計算結果だけ。帯の名前・区切り・判定の言葉も analysis.js から読む。
 import { BANDS, F_MIN, F_MAX, N_POINTS, VERDICT_KANJI, VERDICT_WORD, compareTakes, takeProblem, analyzeTake, LEVELS, MIN_USED_SEC,
-  compareTone, shapeOf, summarizeTake, takeNotes, TONE_WORD, TONE_KANJI } from './analysis.js';
+  compareTone, shapeOf, summarizeTake, takeNotes, TONE_WORD, TONE_KANJI, clipRatioOf, CLIP_RATIO } from './analysis.js';
 import { saveSession, listSessions, getSession, deleteSession, saveTakePcm, loadTakePcm, deleteTakePcm, pendingId, sessionMode } from './store.js';
 import { encodeSession, decodeSession, shareUrl } from './share.js';
 import qrcode from './vendor/qrcode.mjs';
 import * as M from './motion.js';
 import { illustSvg, ILLUST_LABEL } from './illust.js';
+import { encodeWav, exportList } from './wav.js';
 
 const VIEW_KEY = 'kyakuseki.view', VENUE_KEY = 'kyakuseki.venue', SHARED_KEY = 'kyakuseki.shared';
 // アンプの前：どちらに置くか（客席／アンプの前）、比べる相手（記録の id）、録りかけのアンプの名前
@@ -31,7 +32,7 @@ const HZ_MARKS = [['200', 200], ['500', 500], ['1k', 1000], ['2k', 2000]];
 const GRAPH_RANGE_DB = 60;
 // 時間のバー：棒の数（録音ごとに1回だけ計算して控える）、くり返しの最小の長さ（秒。engine と同じ）、なぞったとみなす動き（px）
 const SCRUB_BARS = 96, LOOP_MIN = 0.5, DRAG_PX = 8, SCRUB_FLOOR_DB = 48;
-const METER_FLOOR_DB = LEVELS.floor, METER_QUIET_DB = LEVELS.quiet, METER_LOUD_PEAK_DB = LEVELS.loudPeak;   // 境目は analysis.js にまとめてある
+const METER_FLOOR_DB = LEVELS.floor, METER_QUIET_DB = LEVELS.quiet;   // 境目は analysis.js にまとめてある。「大きすぎる」は割れ（clipping）のときだけ
 
 const NOTE_TEXT = {
   solo_quiet: '単体の音がとても小さいまま使っています。判定は不確かです',
@@ -96,6 +97,12 @@ function marks(W, H) {
   let s = '';
   for (const [x, y] of [[0, 0], [W, 0], [0, H], [W, H]]) s += `<path d="M${x - 7} ${y} H${x + 7} M${x} ${y - 7} V${y + 7}" stroke="${C.paper}" stroke-width="1" fill="none"/><circle cx="${x}" cy="${y}" r="3.5" stroke="${C.paper}" stroke-width="1" fill="none"/>`;
   return s;
+}
+// 客席の注意のうち、割れの2つだけを差し替える（並びは compareTakes と同じ。知らない注意は後ろにそのまま）
+const SEAT_NOTE_ORDER = ['solo_quiet', 'band_quiet', 'solo_clipped', 'band_clipped', 'low_unreliable', 'solo_short', 'band_short'];
+function withClipNotes(notes, clip) {
+  const has = (k) => (k in clip ? clip[k] : notes.includes(k));
+  return [...SEAT_NOTE_ORDER.filter(has), ...notes.filter((k) => !SEAT_NOTE_ORDER.includes(k))];
 }
 function linePoints(spec, W, top, H) {
   const pts = [];
@@ -470,9 +477,11 @@ export function createUI(root, deps) {
   async function buildAmpResult(take) {
     const ref = S.ampRef;
     const refCopy = ref ? { id: ref.id, name: ref.name || '', date: ref.date || '', mock: !!ref.mock, ...ref.take } : null;
+    const refTake = refCopy ? await refPcmOf(refCopy) : null;
+    // 比べる相手の割れは、録音が端末にあれば録音から測り直す（12/21 までの記録は、天井の手前の音まで割れと数えていたため）
+    if (refCopy && refTake && refTake.pcm) refCopy.clipRatio = clipRatioOf(refTake.pcm);
     const cur = summarizeTake(take.analysis);
     const tone = refCopy ? compareTone(refCopy, cur) : null;
-    const refTake = refCopy ? await refPcmOf(refCopy) : null;
     stopPlayback();
     S.prevTone = isAmpRes(S.res) && S.res.live && S.res.tone && tone ? S.res.tone : null;
     S.res = {
@@ -560,12 +569,22 @@ export function createUI(root, deps) {
       if (sess.id) {
         const [a, b] = await Promise.all([loadTakePcm(sess.id, 'solo'), ref && ref.id ? loadTakePcm(ref.id, 'solo') : null]);
         if (a) S.res.takes = { cur: toTk(a), ref: toTk(b) };
+        // 割れの注意は、端末にある録音から測り直す（12/21 までの記録は、天井の手前の音まで割れと数えていた）
+        if (a || b) {
+          if (a && S.res.take) S.res.take = { ...S.res.take, clipRatio: clipRatioOf(a.pcm) };
+          if (b && S.res.ref) S.res.ref = { ...S.res.ref, clipRatio: clipRatioOf(b.pcm) };
+          if (S.res.ref && S.res.take) S.res.tone = compareTone(S.res.ref, S.res.take);
+        }
       }
     } else {
       S.res = { ...sess, live: false, source, saved: source === 'list', takes: null };
       if (source === 'list' && sess.id) {
         const [a, b] = await Promise.all([loadTakePcm(sess.id, 'solo'), loadTakePcm(sess.id, 'band')]);
         if (a && b) S.res.takes = { solo: { kind: 'solo', sampleRate: a.sampleRate, pcm: a.pcm }, band: { kind: 'band', sampleRate: b.sampleRate, pcm: b.pcm } };
+        // 割れの注意は、端末にある録音から測り直す（12/21 までの記録は、天井の手前の音まで割れと数えていた）
+        if (a && b && S.res.comparison && Array.isArray(S.res.comparison.notes)) {
+          S.res.comparison = { ...S.res.comparison, notes: withClipNotes(S.res.comparison.notes, { solo_clipped: clipRatioOf(a.pcm) > CLIP_RATIO, band_clipped: clipRatioOf(b.pcm) > CLIP_RATIO }) };
+        }
       }
     }
     S.sel = defaultSelOf(S.res); S.listenKind = listenDefault(S.res); S.status = '';
@@ -752,6 +771,11 @@ ${liveHtml()}
       bandInner: `${bandPlaying ? ICON.stop(18) : ICON.play}<span>${esc(bandText)}</span>`,
       allInner: `<span>${allPlaying ? '止める' : allWait ? '準備中' : '全体を聴く'}</span>` };
   }
+  // 録った音をファイルにする（結果の中の、いちばん下）。録音が端末にあるときだけ
+  function exportHtml(r) {
+    if (!exportList(r).length) return '';
+    return `<div class="export"><button type="button" class="btn-line" data-act="export">${ICON.down}<span>録った音をファイルにする</span></button><p class="small weak">WAV ファイル。スマホの「ダウンロード」に入る。ほかへ送るかは、あなたが決める</p></div>`;
+  }
   function noteHtml(cmp) {
     return (cmp.notes || []).filter((k) => NOTE_TEXT[k]).slice(0, 2).map((n) => `<p class="note" data-note="${n}">${NOTE_TEXT[n]}</p>`).join('');
   }
@@ -863,6 +887,7 @@ ${liveHtml()}
   <div class="rows ${r.tone ? 'tone' : 'shape'}" role="group" aria-label="帯を選ぶ">${ampRows(r)}</div>
   ${L.level ? `<p class="small weak phrase amp-note" data-level>全体の音量をそろえて比べています。${L.level}</p>` : ''}
   <p class="small weak phrase amp-note">${r.tone ? '帯の区切りと「同じくらい」の幅は仮のもの。' : '数字は、いちばん大きい帯から何dB小さいか。'}</p>
+  ${exportHtml(r)}
 </div>
 ${listenHtml(r)}
 ${footHtml(r)}`;
@@ -888,6 +913,7 @@ ${footHtml(r)}`;
   ${srcTabs(r)}
   <div class="rows" role="group" aria-label="帯を選ぶ">${rows}</div>
   <p class="small weak" style="margin-top:4px">帯の区切りと判定の境目は仮のもの</p>
+  ${exportHtml(r)}
 </div>
 ${listenHtml(r)}
 ${footHtml(r)}`;
@@ -902,6 +928,7 @@ ${footHtml(r)}`;
   <p class="legend">${legend}<br>帯の区切りと判定の境目は仮のもの</p>
   <div class="say">${sayHtml(sb)}</div>
   ${noteHtml(cmp)}
+  ${exportHtml(r)}
 </div>
 ${listenHtml(r)}
 ${footHtml(r)}`;
@@ -1231,7 +1258,7 @@ ${sel}${marks(W, H)}</svg>`);
     const on = lv ? Math.max(0, Math.min(n, Math.round(((lv.rmsDb - METER_FLOOR_DB) / -METER_FLOOR_DB) * n))) : 0;
     for (let i = 0; i < n; i++) m.children[i].classList.toggle('on', i < on);
     const w = root.querySelector('[data-meter-word]');
-    if (w) w.textContent = !lv ? '—' : (lv.clipping || lv.peakDb >= METER_LOUD_PEAK_DB) ? '大きすぎる' : lv.rmsDb < METER_QUIET_DB ? '小さい' : 'ちょうどいい';
+    if (w) w.textContent = !lv ? '—' : lv.clipping ? '大きすぎる' : lv.rmsDb < METER_QUIET_DB ? '小さい' : 'ちょうどいい';
   }
   function drawWave() {
     const w = root.querySelector('[data-wave]'); if (!w) return;
@@ -1956,6 +1983,17 @@ ${sel}${marks(W, H)}</svg>`);
         S.status = ''; S.share = null; setMode('share');
         const code = await encodeSession(sessionOf(S.res));
         S.share = { code, url: shareUrl(code) };
+        return render();
+      }
+      case 'export': {      // 録った音を WAV にして、端末の「ダウンロード」へ（2つのときは少し間をあける）
+        const list = exportList(S.res); if (!list.length) return;
+        list.forEach((f, i) => setTimeout(() => {
+          const url = URL.createObjectURL(new Blob([encodeWav(f.pcm, f.sampleRate)], { type: 'audio/wav' }));
+          const a = document.createElement('a'); a.href = url; a.download = f.name; a.style.display = 'none';
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+        }, i * 400));
+        S.status = `ファイルにしました（${list.map((f) => f.name).join('、')}）。スマホなら「ダウンロード」の中にあります。`;
         return render();
       }
       case 'copy': {

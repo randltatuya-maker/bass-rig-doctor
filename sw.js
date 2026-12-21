@@ -1,5 +1,5 @@
 // sw.js：tools/make_sw.py が作る。手で書き換えない。
-const VERSION = '1a3422ffd68e';
+const VERSION = 'cfaeaadb6570';
 const CACHE = 'brd-kyakuseki-' + VERSION;
 const FILES = [
   "./",
@@ -23,6 +23,7 @@ const FILES = [
   "./js/store.js",
   "./js/ui.js",
   "./js/vendor/qrcode.mjs",
+  "./js/wav.js",
   "./manifest.webmanifest"
 ];
 self.addEventListener('install', (e) => {

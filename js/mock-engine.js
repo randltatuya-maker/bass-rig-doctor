@@ -1,7 +1,7 @@
 // mock-engine.js：Engine（API.md）と同じ形の「見本の音」。マイクを使わず、合成した音を返す。
 // 使う場面：?mock=1 のとき、getUserMedia が無い／使えない環境、engine.js が読めないとき。
 // 確認用の入口（URL の case=）：clip（単体が割れる）／denied／insecure／nodevice（open() が失敗する）／agc（自動の音量調整が切れていない）
-import { analyzeTake, BANDS, N_POINTS } from './analysis.js';
+import { analyzeTake, BANDS, N_POINTS, isClipSample } from './analysis.js';
 
 export const MOCK_SAMPLE_RATE = 24000;   // 見本は軽くするため 24kHz（帯の上端 2.5kHz より十分高い）
 export const MOCK_SOLO_SEC = 12;
@@ -164,7 +164,7 @@ export function createEngine(options = {}) {
         for (let s = 0; s + sr <= pcm.length && out.length < 8; s += sr) {
           const seg = pcm.subarray(s, s + sr), a = analyzeTake(seg, sr);
           let peak = 0, sq = 0, clip = 0;
-          for (let i = 0; i < seg.length; i++) { const v = Math.abs(seg[i]); peak = Math.max(peak, v); sq += seg[i] * seg[i]; if (v >= 0.985) clip++; }
+          for (let i = 0; i < seg.length; i++) { const v = Math.abs(seg[i]); peak = Math.max(peak, v); sq += seg[i] * seg[i]; if (isClipSample(seg[i])) clip++; }
           out.push({ spectrum: a.spectrum, rmsDb: 10 * Math.log10(Math.max(sq / seg.length, 1e-20)), peakDb: 20 * Math.log10(Math.max(peak, 1e-10)), clipping: clip > 0 });
         }
         sliceSpectra[k] = out;

@@ -388,6 +388,82 @@ async def main():
             if errors: ng("小さい音の確認でエラー: " + " | ".join(errors[:5]))
             await ctx.close(); await b.close()
 
+            # 12/22：Android の実機で、アンプの音量を下げても割れの印が出た報告への直し。
+            # 天井の手前（ピーク 0.99）まで持ち上がった音では印も「大きすぎる」も出ず、天井で頭打ちの音では出ることを、本物の録音部品で確かめる
+            with wave.open(WAV, "rb") as src:
+                raw = src.readframes(src.getnframes())
+            vals = struct.unpack("<%dh" % (len(raw) // 2), raw)[:48000 * 14]     # ベース単体の区間だけ
+            vpk = max(abs(v) for v in vals)
+            for case, gain in (("hot", 0.99 * 32767 / vpk), ("clip", 2.2 * 32767 / vpk)):
+                print(f"== 割れの見方（{'天井の手前まで大きい音' if case == 'hot' else '天井で頭打ちの音'}・アンプの前）")
+                cw = os.path.join(os.path.dirname(sil), f"{case}.wav")
+                with wave.open(cw, "wb") as wv:
+                    wv.setnchannels(1); wv.setsampwidth(2); wv.setframerate(48000)
+                    wv.writeframes(struct.pack("<%dh" % len(vals), *[max(-32767, min(32767, int(round(v * gain)))) for v in vals]))
+                b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={cw}"])
+                ctx = await b.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, permissions=["microphone"])
+                pg = await ctx.new_page(); errors = []
+                pg.on("pageerror", lambda e: errors.append("uncaught: " + str(e)))
+                await pg.goto(base + "index.html")
+                await pg.wait_for_selector("#app.idle [data-act=place-amp]", timeout=15000)
+                await pg.click("[data-act=place-amp]"); await pg.wait_for_selector("#app.idle [data-act=rec-amp]", timeout=8000)
+                await pg.wait_for_timeout(800)
+                await pg.click("[data-act=rec-amp]"); await pg.wait_for_selector("#app.rec")
+                seen_clip, words = False, set()
+                for _ in range(45):
+                    st_ = await pg.evaluate("[document.getElementById('app').classList.contains('clipping'), (document.querySelector('#app.rec [data-meter-word]') || {}).textContent || '']")
+                    seen_clip = seen_clip or st_[0]; words.add(st_[1])
+                    await pg.wait_for_timeout(100)
+                if case == "clip": await pg.screenshot(path=os.path.join(ROOT, "tests", "e2e_clip_rec.png"))
+                await pg.click("[data-act=stop]")
+                try:
+                    await pg.wait_for_selector("#app.result", timeout=15000); await pg.wait_for_timeout(1200)
+                    notes = await pg.eval_on_selector_all(".note[data-note]", "els => els.map(e => e.dataset.note)")
+                except Exception as e:
+                    notes = None; ng(f"[{case}] 結果の画面が出ない: " + str(e)[:120])
+                # 録った音をファイルにする（12/22）：出てきた WAV が、いま録った音そのもの（16bit・モノラル・音の処理と同じ標本化の速さ、割れの数え方も同じ）
+                async def export_check(label):
+                    try:
+                        async with pg.expect_download(timeout=10000) as dli:
+                            await pg.click("[data-act=export]")
+                        dl = await dli.value
+                        fn, fp = dl.suggested_filename, await dl.path()
+                        with wave.open(str(fp), "rb") as wr:
+                            ch, sw, fr, nfr = wr.getnchannels(), wr.getsampwidth(), wr.getframerate(), wr.getnframes()
+                            smp = struct.unpack("<%dh" % nfr, wr.readframes(nfr))
+                        rail = sum(1 for x in smp if abs(x) >= 32735) / max(1, nfr)     # |x| >= 0.999（analysis.js の CLIP_LEVEL）
+                        st = (await pg.locator(".status").first.text_content()) if await pg.locator(".status").count() else ""
+                        good = fn.startswith("amp_") and fn.endswith(".wav") and (ch, sw) == (1, 2) and fr in (44100, 48000) and 2.5 <= nfr / fr <= 5.5 and fn in (st or "")
+                        good = good and ((rail > 0.001) if case == "clip" else (rail == 0))
+                        if good: ok(f"[{case}{label}] 録った音をファイルにできる（{fn}・{fr}Hz・{nfr / fr:.2f}秒・天井 {rail * 100:.2f}%）")
+                        else: ng(f"[{case}{label}] ファイルがおかしい（{fn} {ch}ch {sw * 8}bit {fr}Hz {nfr / fr:.2f}秒 天井 {rail:.4f} 知らせ={st!r}）")
+                        return nfr
+                    except Exception as e:
+                        ng(f"[{case}{label}] 録った音をファイルにできない: " + str(e)[:160]); return None
+                n_live = await export_check("・録った結果") if notes is not None else None
+                if case == "clip" and n_live:
+                    # 記録に残して、一覧から開いても同じ長さのファイルになり、割れの注意も付いたまま
+                    await pg.click("[data-act=save]"); await pg.wait_for_selector("[data-act=save-do]", timeout=8000)
+                    await pg.click("[data-act=save-do]"); await pg.wait_for_selector("#app.result [data-act=list]", timeout=8000)
+                    await pg.click("#app.result [data-act=list]"); await pg.wait_for_selector("[data-act=open]", timeout=8000)
+                    await pg.click("[data-act=open]"); await pg.wait_for_selector("#app.result [data-act=export]", timeout=8000); await pg.wait_for_timeout(800)
+                    notes_l = await pg.eval_on_selector_all(".note[data-note]", "els => els.map(e => e.dataset.note)")
+                    n_list = await export_check("・記録から開いた結果")
+                    if n_list == n_live and "cur_clipped" in notes_l: ok(f"記録から開いても、同じ長さのファイルになり、割れの注意も付いたまま（{notes_l}）")
+                    else: ng(f"記録から開いたときのファイルか注意がおかしい（{n_list} / {n_live}、{notes_l}）")
+                if case == "hot":
+                    if not seen_clip and "大きすぎる" not in words: ok(f"天井の手前（ピーク 0.99）の音では、割れの印も「大きすぎる」も出ない（{sorted(w for w in words if w)}）")
+                    else: ng(f"天井の手前の音で、割れの印か「大きすぎる」が出た（印={seen_clip}, 言葉={sorted(words)}）")
+                    if notes is not None and "cur_clipped" not in notes: ok(f"天井の手前の音は、結果に「割れていました」が付かない（{notes}）")
+                    elif notes is not None: ng(f"天井の手前の音に「割れていました」が付いた（{notes}）")
+                else:
+                    if seen_clip and "大きすぎる" in words: ok("天井で頭打ちの音では、録音中に割れの印と「大きすぎる」が出る")
+                    else: ng(f"天井で頭打ちの音なのに、割れの印が出ない（印={seen_clip}, 言葉={sorted(words)}）")
+                    if notes is not None and "cur_clipped" in notes: ok(f"天井で頭打ちの音は、結果に「割れていました」が付く（{notes}）")
+                    elif notes is not None: ng(f"天井で頭打ちの音に「割れていました」が付かない（{notes}）")
+                if errors: ng(f"[{case}] エラー: " + " | ".join(errors[:5]))
+                await ctx.close(); await b.close()
+
             print("== 120秒の録音（録りかけに直接入れて、読み込み直す）")
             b = await p.chromium.launch(args=["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", f"--use-file-for-fake-audio-capture={WAV}"])
             ctx = await b.new_context(viewport={"width": 360, "height": 740}, is_mobile=True, has_touch=True, permissions=["microphone"])
